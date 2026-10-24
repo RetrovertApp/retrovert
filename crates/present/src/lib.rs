@@ -6,7 +6,7 @@
 //! with fixed capacity chosen at construction, so the steady-state visualization cadence
 //! of the runtime contract holds: no allocation, no locks, bounded work per call.
 
-use retrovert_host::ffi::playback::{RVColumnKind, RVPatternCell};
+use retrovert_host::ffi::playback::{RVColumnKind, RVPatternCell, RVTrackerPosition};
 use retrovert_host::visualization::VizSnapshot;
 
 /// One vertex of a scope polyline. `x` runs 0..=1 across the width, `y` is the sample
@@ -303,7 +303,12 @@ impl PatternGrid {
     /// snapshot. Returns whether the cells changed. A snapshot without a position clears
     /// the grid.
     pub fn fill_from(&mut self, snapshot: &VizSnapshot) -> bool {
-        let Some(position) = snapshot.position else {
+        self.follow(snapshot.position, snapshot.cells())
+    }
+
+    /// [`PatternGrid::fill_from`] for a position and cells held apart from a snapshot.
+    fn follow(&mut self, position: Option<RVTrackerPosition>, cells: &[RVPatternCell]) -> bool {
+        let Some(position) = position else {
             let had = self.rows > 0;
             self.rows = 0;
             self.key = None;
@@ -314,7 +319,7 @@ impl PatternGrid {
         if self.key == Some(key) {
             return false;
         }
-        self.load(position.window_lo, position.row, snapshot.cells());
+        self.load(position.window_lo, position.row, cells);
         self.key = Some(key);
         true
     }
