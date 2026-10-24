@@ -180,7 +180,7 @@ pub struct GridColumn {
 /// The pattern grid a renderer draws: the decoder's row window as cells, plus where the
 /// cursor is. Fixed capacity from the layout at construction; refilled in place per frame.
 ///
-/// The cells are copied only when the window moves to another pattern, since a pattern's
+/// The cells are copied only when the window moves to another pattern (another order or pattern number), since a pattern's
 /// text does not change while it plays; [`PatternGrid::fill_from`] says when that happened
 /// so a renderer can keep its glyphs otherwise. Cell order is row-major: row, then channel,
 /// then column, the order the decoder writes.
@@ -192,8 +192,9 @@ pub struct PatternGrid {
     rows: usize,
     window_lo: u32,
     cursor: u32,
-    /// The pattern and window the cells were copied from, if any.
-    key: Option<(u32, u32, u32)>,
+    /// The order, pattern and window the cells were copied from, if any. A decoder may number
+    /// only one of order and pattern, so the other stays 0 and cannot tell patterns apart.
+    key: Option<(u32, u32, u32, u32)>,
 }
 
 impl PatternGrid {
@@ -315,7 +316,12 @@ impl PatternGrid {
             return had;
         };
         self.cursor = position.row;
-        let key = (position.pattern, position.window_lo, position.window_hi);
+        let key = (
+            position.order,
+            position.pattern,
+            position.window_lo,
+            position.window_hi,
+        );
         if self.key == Some(key) {
             return false;
         }
@@ -649,6 +655,26 @@ mod tests {
         );
     }
 
+    fn position(order: u32, pattern: u32) -> RVTrackerPosition {
+        RVTrackerPosition {
+            order,
+            pattern,
+            row: 0,
+            window_lo: 0,
+            window_hi: 2,
+        }
+    }
+
+    #[test]
+    fn a_new_order_reloads_the_cells_even_when_the_pattern_number_stays() {
+        // A decoder with no pattern numbers reports pattern 0 for every order.
+        let mut g = grid();
+        assert!(g.follow(Some(position(0, 0)), &[cell("C-4"); 12]));
+        assert!(!g.follow(Some(position(0, 0)), &[cell("C-4"); 12]));
+        assert!(g.follow(Some(position(1, 0)), &[cell("D-5"); 12]));
+        assert_eq!(&g.row(0).unwrap()[0].text[..3], b"D-5");
+    }
+
     #[test]
     fn vu_rises_at_once_and_falls_by_the_rate() {
         let mut meter = VuMeter::new(4, 0.25);
@@ -687,7 +713,7 @@ mod tests {
     #[test]
     fn pattern_grid_load_clears_cached_snapshot_key() {
         let mut g = grid();
-        g.key = Some((1, 0, 4));
+        g.key = Some((0, 1, 0, 4));
         g.load(0, 1, &[cell("C-4"); 6]);
         assert_eq!(g.key, None);
     }
