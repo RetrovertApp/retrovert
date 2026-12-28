@@ -228,8 +228,8 @@ impl WorkerState {
             .and_then(|a| a.download.clone())
     }
 
-    fn has_idle_worker(&self) -> bool {
-        self.active.iter().any(|a| a.slot.is_none())
+    fn idle_workers(&self) -> usize {
+        self.active.iter().filter(|a| a.slot.is_none()).count()
     }
 
     fn is_digest_active(&self, digest: &ArtifactDigest) -> bool {
@@ -283,6 +283,36 @@ fn next_eligible_pending(shared: &Shared, state: &WorkerState) -> Option<usize> 
         }
     }
     next_pending(&snapshot)
+}
+
+/// Hide pending user slots whose digest is already owned by an active
+/// user-priority worker or already represented by an earlier pending user
+/// slot, so serialized duplicate-digest requests do not preempt background
+/// work for a worker that cannot claim them.
+fn mask_serialized_pending_user(shared: &Shared, state: &WorkerState, snapshot: &mut [Entry]) {
+    let mut blocked: Vec<ArtifactDigest> = state
+        .active
+        .iter()
+        .filter_map(|active| {
+            let slot = active.slot?;
+            (snapshot[slot].priority == Priority::User)
+                .then_some(active.digest)
+                .flatten()
+        })
+        .collect();
+    for (index, entry) in snapshot.iter_mut().enumerate() {
+        if !entry.is_user_pending() {
+            continue;
+        }
+        let Some(digest) = shared.slots[index].digest() else {
+            continue;
+        };
+        if blocked.contains(&digest) {
+            entry.in_use = false;
+        } else {
+            blocked.push(digest);
+        }
+    }
 }
 
 /// Arm drain workers up to the configured count, if there is pending work.
@@ -795,9 +825,11 @@ impl TransferQueue {
 
     /// Queue a transfer, or `None` when all [`QUEUE_MAX`] slots are in use.
     ///
-    /// With every worker busy, a [`Priority::User`] request preempts one
-    /// in-flight [`Priority::Background`] transfer, which pauses and
-    /// auto-resumes once user-priority work has drained.
+    /// A [`Priority::User`] request hands off any active
+    /// [`Priority::Background`] transfer holding the same digest, and preempts
+    /// active background transfers whenever distinct pending user work exceeds
+    /// the workers that are idle or already yielding; preempted entries pause
+    /// and auto-resume once user-priority work has drained.
     #[must_use]
     pub fn queue(&self, request: Request) -> Option<EntryId> {
         let shared = &self.shared;
@@ -809,10 +841,11 @@ impl TransferQueue {
             .position(|slot| !slot.in_use.load(Ordering::Acquire))?;
         let slot = &shared.slots[index];
         let priority = request.priority;
+        let digest = request.digest;
 
         *lock(&slot.request) = Some(SlotRequest {
             url: request.url,
-            digest: request.digest,
+            digest,
             expected_size: request.expected_size,
         });
         *lock(&slot.path) = None;
@@ -826,15 +859,32 @@ impl TransferQueue {
         slot.set_state(State::Pending);
         slot.in_use.store(true, Ordering::Release);
 
-        let mut snapshot = shared.snapshot_all();
-        if let Some(target) = preempt_for_user(
-            &mut snapshot,
-            &state.claimed(),
-            priority,
-            state.has_idle_worker(),
-        ) {
-            shared.slots[target].apply(&snapshot[target]);
-            request_pause(&shared.slots[target], &state, target);
+        if priority == Priority::User {
+            let mut snapshot = shared.snapshot_all();
+            // Hand off a background worker already transferring this digest
+            // directly, so the user request neither waits behind it nor
+            // displaces an unrelated background transfer.
+            if let Some(target) = state.active.iter().find_map(|active| {
+                let slot_index = active.slot?;
+                let entry = snapshot[slot_index];
+                (active.digest == Some(digest)
+                    && entry.in_use
+                    && entry.priority == Priority::Background
+                    && entry.state == State::Downloading)
+                    .then_some(slot_index)
+            }) {
+                snapshot[target].state = State::Preempted;
+                shared.slots[target].apply(&snapshot[target]);
+                request_pause(&shared.slots[target], &state, target);
+            }
+
+            mask_serialized_pending_user(shared, &state, &mut snapshot);
+            let claimed = state.claimed();
+            let idle = state.idle_workers();
+            while let Some(target) = preempt_for_user(&mut snapshot, &claimed, priority, idle) {
+                shared.slots[target].apply(&snapshot[target]);
+                request_pause(&shared.slots[target], &state, target);
+            }
         }
 
         arm_workers(shared, &mut state);
@@ -1102,6 +1152,160 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), QUEUE_MAX);
         assert!(queue.queue(request(QUEUE_MAX)).is_none());
+    }
+
+    fn stopped_queue(dir: &std::path::Path, workers: usize) -> TransferQueue {
+        let queue = queue_over(
+            dir,
+            Config {
+                workers,
+                ..Config::default()
+            },
+        );
+        queue.shared.running.store(false, Ordering::Release);
+        queue
+    }
+
+    fn claim_downloading(queue: &TransferQueue, ids: &[EntryId]) {
+        let mut state = queue.shared.queue_lock();
+        for (worker, &id) in ids.iter().enumerate() {
+            state.active[worker].slot = Some(id.0);
+            state.active[worker].digest = queue.shared.slots[id.0].digest();
+            queue.shared.slots[id.0].set_state(State::Downloading);
+        }
+    }
+
+    fn user_request(seed: usize) -> Request {
+        Request {
+            priority: Priority::User,
+            ..request(seed)
+        }
+    }
+
+    #[test]
+    fn a_second_user_request_preempts_even_when_an_earlier_worker_just_went_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = stopped_queue(dir.path(), 2);
+
+        let a = queue.queue(request(0)).expect("slot for a");
+        let b = queue.queue(request(1)).expect("slot for b");
+        claim_downloading(&queue, &[a]);
+        // Simulate worker 1 having already released `b` in `finish()`
+        // before re-acquiring `queue_lock` in `run_drain()`.
+        queue.shared.slots[b.0].set_state(State::Preempted);
+
+        let _first = queue.queue(user_request(2)).expect("slot for first");
+        assert_eq!(
+            queue.state(a),
+            State::Downloading,
+            "the idle worker covers the first pending user request"
+        );
+
+        let _second = queue.queue(user_request(3)).expect("slot for second");
+        assert_eq!(
+            queue.state(a),
+            State::Preempted,
+            "a second pending user request exceeds the single idle worker and must preempt"
+        );
+        assert!(
+            queue.shared.slots[a.0]
+                .pause_requested
+                .load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn duplicate_digest_user_request_does_not_preempt_a_second_background_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = stopped_queue(dir.path(), 2);
+
+        let a = queue.queue(request(0)).expect("slot for a");
+        let b = queue.queue(request(1)).expect("slot for b");
+        claim_downloading(&queue, &[a, b]);
+
+        let _first = queue.queue(user_request(2)).expect("slot for first");
+        let _second = queue.queue(user_request(2)).expect("slot for duplicate");
+
+        let preempted = [a, b]
+            .into_iter()
+            .filter(|&id| queue.state(id) == State::Preempted)
+            .count();
+        assert_eq!(
+            preempted, 1,
+            "duplicate-digest user requests serialize on one worker and must preempt only one background transfer"
+        );
+    }
+
+    #[test]
+    fn duplicate_digest_with_active_user_worker_does_not_preempt_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = stopped_queue(dir.path(), 2);
+
+        let bg = queue.queue(request(0)).expect("slot for bg");
+        let active_user = queue.queue(user_request(1)).expect("slot for active user");
+        claim_downloading(&queue, &[bg, active_user]);
+
+        let _dup = queue.queue(user_request(1)).expect("slot for duplicate");
+        assert_eq!(
+            queue.state(bg),
+            State::Downloading,
+            "duplicate user request serialized behind an active user transfer must not preempt background work"
+        );
+    }
+
+    #[test]
+    fn user_request_for_active_background_digest_hands_off_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = stopped_queue(dir.path(), 1);
+
+        let bg = queue.queue(request(0)).expect("slot for bg");
+        claim_downloading(&queue, &[bg]);
+
+        let _user = queue.queue(user_request(0)).expect("slot for user");
+        assert_eq!(
+            queue.state(bg),
+            State::Preempted,
+            "a single-worker background transfer must yield to a user request for the same digest"
+        );
+        assert!(
+            queue.shared.slots[bg.0]
+                .pause_requested
+                .load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn same_digest_handoff_followed_by_distinct_user_preempts_both_background_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = stopped_queue(dir.path(), 2);
+
+        let x = queue.queue(request(0)).expect("slot for x");
+        let y = queue.queue(request(1)).expect("slot for y");
+        claim_downloading(&queue, &[x, y]);
+        queue.shared.slots[x.0]
+            .bytes_downloaded
+            .store(100, Ordering::Release);
+        queue.shared.slots[y.0]
+            .bytes_downloaded
+            .store(900, Ordering::Release);
+
+        let _u_x = queue.queue(user_request(0)).expect("slot for user x");
+        assert_eq!(queue.state(x), State::Preempted);
+        assert_eq!(queue.state(y), State::Downloading);
+
+        let _u_z = queue.queue(user_request(2)).expect("slot for user z");
+        assert_eq!(queue.state(x), State::Preempted);
+        assert_eq!(queue.state(y), State::Preempted);
+        assert!(
+            queue.shared.slots[x.0]
+                .pause_requested
+                .load(Ordering::Acquire)
+        );
+        assert!(
+            queue.shared.slots[y.0]
+                .pause_requested
+                .load(Ordering::Acquire)
+        );
     }
 
     fn request(seed: usize) -> Request {

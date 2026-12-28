@@ -107,13 +107,17 @@ impl Entry {
     pub(super) fn progress(&self) -> f32 {
         policy::progress(self.bytes_downloaded, self.bytes_total)
     }
+
+    /// Whether this entry is a user-priority transfer still waiting for a
+    /// worker.
+    pub(super) fn is_user_pending(&self) -> bool {
+        self.in_use && self.priority == Priority::User && self.state == State::Pending
+    }
 }
 
 /// Whether any in-use entry is a user-priority transfer still pending.
 pub(super) fn has_user_pending(entries: &[Entry]) -> bool {
-    entries
-        .iter()
-        .any(|e| e.in_use && e.priority == Priority::User && e.state == State::Pending)
+    entries.iter().any(Entry::is_user_pending)
 }
 
 /// Pick the next pending entry to run: highest priority first, ties broken by
@@ -191,21 +195,36 @@ pub(super) fn remove(entry: &mut Entry, is_active: bool) -> bool {
 /// Pick one active background transfer to yield its worker, mark it Preempted
 /// so it pauses and later auto-resumes, and return its index.
 ///
-/// Nothing yields while `idle_worker` — the queued entry runs on that worker
-/// instead — or when the entry queued is itself background. Otherwise the
-/// fewest bytes on disk goes, ties to whichever was queued last. Bytes rather
-/// than the fraction covered, which is unknown until the server declares a
-/// length.
+/// Nothing yields when the entry queued is itself background, or when idle
+/// workers plus active workers already yielding (`State::Preempted`) already
+/// cover every pending user-priority entry (including the one just queued).
+/// Otherwise the fewest bytes on disk goes, ties to whichever was queued last.
+/// Bytes rather than the fraction covered, which is unknown until the server
+/// declares a length.
 ///
+/// `entries` must already contain the queued entry in [`State::Pending`].
 /// `active` is the slots workers currently hold; indices outside `entries` are
 /// ignored.
 pub(super) fn preempt_for_user(
     entries: &mut [Entry],
     active: &[usize],
     queued_priority: Priority,
-    idle_worker: bool,
+    idle_workers: usize,
 ) -> Option<usize> {
-    if queued_priority != Priority::User || idle_worker {
+    if queued_priority != Priority::User {
+        return None;
+    }
+
+    let pending_user = entries.iter().filter(|e| e.is_user_pending()).count();
+    let yielding = active
+        .iter()
+        .filter(|&&i| {
+            entries
+                .get(i)
+                .is_some_and(|e| e.in_use && e.state == State::Preempted)
+        })
+        .count();
+    if pending_user <= idle_workers.saturating_add(yielding) {
         return None;
     }
 
@@ -412,49 +431,118 @@ mod tests {
         let mut entries = [
             e(Priority::Background, State::Downloading, 0),
             e(Priority::Background, State::Pending, 0),
+            e(Priority::User, State::Pending, 1),
         ];
         assert_eq!(
-            preempt_for_user(&mut entries, &[0], Priority::User, false),
+            preempt_for_user(&mut entries, &[0], Priority::User, 0),
             Some(0)
         );
         assert_eq!(entries[0].state, State::Preempted);
         assert_eq!(entries[1].state, State::Pending);
 
         // A queued background transfer does not preempt.
-        let mut background = [e(Priority::Background, State::Downloading, 0)];
+        let mut background = [
+            e(Priority::Background, State::Downloading, 0),
+            e(Priority::Background, State::Pending, 1),
+        ];
         assert_eq!(
-            preempt_for_user(&mut background, &[0], Priority::Background, false),
+            preempt_for_user(&mut background, &[0], Priority::Background, 0),
             None
         );
         assert_eq!(background[0].state, State::Downloading);
 
         // An active user transfer is not preempted by another user transfer.
-        let mut active_user = [e(Priority::User, State::Downloading, 0)];
+        let mut active_user = [
+            e(Priority::User, State::Downloading, 0),
+            e(Priority::User, State::Pending, 1),
+        ];
         assert_eq!(
-            preempt_for_user(&mut active_user, &[0], Priority::User, false),
+            preempt_for_user(&mut active_user, &[0], Priority::User, 0),
             None
         );
         assert_eq!(active_user[0].state, State::Downloading);
 
         // Nothing active is nothing to preempt.
-        let mut idle = [e(Priority::Background, State::Pending, 0)];
-        assert_eq!(
-            preempt_for_user(&mut idle, &[], Priority::User, false),
-            None
-        );
+        let mut idle = [
+            e(Priority::Background, State::Pending, 0),
+            e(Priority::User, State::Pending, 1),
+        ];
+        assert_eq!(preempt_for_user(&mut idle, &[], Priority::User, 0), None);
     }
 
-    /// Nothing yields while a worker is free: the queued user entry runs on
-    /// that worker, so pausing background work would cost progress for
+    /// Nothing yields while enough workers are free: the queued user entry runs
+    /// on a free worker, so pausing background work would cost progress for
     /// nothing.
     #[test]
     fn a_free_worker_preempts_nothing() {
-        let mut entries = [e(Priority::Background, State::Downloading, 0)];
+        let mut entries = [
+            e(Priority::Background, State::Downloading, 0),
+            e(Priority::User, State::Pending, 1),
+        ];
         assert_eq!(
-            preempt_for_user(&mut entries, &[0], Priority::User, true),
+            preempt_for_user(&mut entries, &[0], Priority::User, 1),
             None
         );
         assert_eq!(entries[0].state, State::Downloading);
+    }
+
+    /// An idle worker already spoken for by one pending user transfer cannot
+    /// also serve a second: queuing the second still preempts the active
+    /// background transfer.
+    #[test]
+    fn an_idle_worker_covered_by_earlier_user_work_still_preempts() {
+        let mut entries = [
+            e(Priority::Background, State::Downloading, 0),
+            e(Priority::Background, State::Preempted, 1),
+            e(Priority::User, State::Pending, 2),
+            e(Priority::User, State::Pending, 3),
+        ];
+        assert_eq!(
+            preempt_for_user(&mut entries, &[0], Priority::User, 1),
+            Some(0)
+        );
+        assert_eq!(entries[0].state, State::Preempted);
+
+        // Two free workers cover two pending user entries without preempting.
+        let mut two_idle = [
+            e(Priority::Background, State::Downloading, 0),
+            e(Priority::User, State::Pending, 1),
+            e(Priority::User, State::Pending, 2),
+        ];
+        assert_eq!(
+            preempt_for_user(&mut two_idle, &[0], Priority::User, 2),
+            None
+        );
+        assert_eq!(two_idle[0].state, State::Downloading);
+    }
+
+    /// An active worker already yielding (`Preempted`) covers one pending user
+    /// entry, so a second background worker yields only when pending user work
+    /// exceeds the workers already yielding.
+    #[test]
+    fn yielding_workers_count_toward_pending_user_capacity() {
+        let mut covered = [
+            e(Priority::Background, State::Downloading, 0),
+            e(Priority::Background, State::Preempted, 1),
+            e(Priority::User, State::Pending, 2),
+        ];
+        assert_eq!(
+            preempt_for_user(&mut covered, &[0, 1], Priority::User, 0),
+            None
+        );
+        assert_eq!(covered[0].state, State::Downloading);
+
+        let mut needs_second = [
+            e(Priority::Background, State::Downloading, 0),
+            e(Priority::Background, State::Preempted, 1),
+            e(Priority::User, State::Pending, 2),
+            e(Priority::User, State::Pending, 3),
+        ];
+        assert_eq!(
+            preempt_for_user(&mut needs_second, &[0, 1], Priority::User, 0),
+            Some(0)
+        );
+        assert_eq!(needs_second[0].state, State::Preempted);
     }
 
     /// With several workers busy on background work, the least-progressed
@@ -465,12 +553,13 @@ mod tests {
             e(Priority::Background, State::Downloading, 10),
             e(Priority::Background, State::Downloading, 20),
             e(Priority::User, State::Downloading, 30),
+            e(Priority::User, State::Pending, 40),
         ];
         entries[0].bytes_downloaded = 900;
         entries[1].bytes_downloaded = 100;
 
         assert_eq!(
-            preempt_for_user(&mut entries, &[0, 1, 2], Priority::User, false),
+            preempt_for_user(&mut entries, &[0, 1, 2], Priority::User, 0),
             Some(1)
         );
         assert_eq!(entries[1].state, State::Preempted);
@@ -485,9 +574,10 @@ mod tests {
         let mut entries = [
             e(Priority::Background, State::Downloading, 10),
             e(Priority::Background, State::Downloading, 50),
+            e(Priority::User, State::Pending, 60),
         ];
         assert_eq!(
-            preempt_for_user(&mut entries, &[0, 1], Priority::User, false),
+            preempt_for_user(&mut entries, &[0, 1], Priority::User, 0),
             Some(1)
         );
     }
