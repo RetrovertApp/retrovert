@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! `publish` commits a release-set manifest as the channel's sole target, and
 //! the real client library resolves the latest generation.
 //!

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! `init` produces a channel that the real client library accepts.
 //!
 //! Verification goes through `sigstore-tuf` — the crate the updater will use —

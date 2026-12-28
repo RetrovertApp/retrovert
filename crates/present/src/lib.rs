@@ -205,12 +205,12 @@ impl PatternGrid {
     /// Panics if `row_budget * channels * columns.len()` overflows `usize`.
     #[must_use]
     pub fn new(channels: usize, columns: &[GridColumn], row_budget: usize) -> Self {
-        let stride = channels
-            .checked_mul(columns.len())
-            .expect("pattern grid row stride overflow");
-        let total_cells = row_budget
-            .checked_mul(stride)
-            .expect("pattern grid capacity overflow");
+        let Some(stride) = channels.checked_mul(columns.len()) else {
+            panic!("pattern grid row stride overflow");
+        };
+        let Some(total_cells) = row_budget.checked_mul(stride) else {
+            panic!("pattern grid capacity overflow");
+        };
         Self {
             columns: columns.into(),
             channels,

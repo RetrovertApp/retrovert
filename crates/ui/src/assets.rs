@@ -4,6 +4,7 @@ use flowi::{Image, ImageHandle};
 
 use crate::model::CoverArtKey;
 
+/// Preloaded cover-art textures for the UI.
 pub struct CoverAssets {
     sid_silicon: ImageHandle,
     amiga_copper: ImageHandle,
@@ -12,6 +13,8 @@ pub struct CoverAssets {
 }
 
 impl CoverAssets {
+    /// Loads cover-art PNG assets from disk, falling back to empty handles if absent.
+    #[must_use]
     pub fn load() -> Self {
         let Some(dir) = locate_assets_dir() else {
             return Self::empty();
@@ -27,6 +30,7 @@ impl CoverAssets {
         }
     }
 
+    /// Returns the loaded image handle for `key`.
     #[must_use]
     pub fn get(&self, key: CoverArtKey) -> ImageHandle {
         match key {

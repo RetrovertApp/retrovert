@@ -22,12 +22,18 @@ const MEDIA_PROBE_BYTES: usize = 16_384;
 /// Playback state observed by the host adapter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackStatus {
+    /// No session is currently mounted.
     #[default]
     Idle,
+    /// A session is being prepared.
     Loading,
+    /// Audio is actively decoding and playing.
     Playing,
+    /// Playback is paused.
     Paused,
+    /// Playback stopped due to an error.
     Error,
+    /// The mounted track reached its end.
     Finished,
 }
 
@@ -35,14 +41,19 @@ pub enum PlaybackStatus {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum BackendError {
+    /// Failed to read media bytes from disk.
     #[error("could not read media")]
     Media(#[source] std::io::Error),
+    /// No loaded playback plugin accepted the media file.
     #[error("no playback plugin accepted the media")]
     NoPlugin,
+    /// The underlying decode session returned an error.
     #[error("decode session failed")]
     Session(#[source] SessionError),
+    /// Visualization capture failed.
     #[error("visualization capture failed")]
     Visualization(#[source] VisualizationError),
+    /// The owned playback runtime returned an error.
     #[error("decode runtime failed")]
     Runtime(#[source] OwnedSessionError),
 }
@@ -136,6 +147,7 @@ pub struct PlayerBackend {
 
 impl PlayerBackend {
     /// Loads decoder plugins and fixes the render and visualization budgets.
+    #[must_use]
     pub fn new(
         plugin_paths: &[PathBuf],
         visualization: VisualizationConfig,

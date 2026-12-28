@@ -8,10 +8,6 @@ pub struct PendingFileDialog {
 }
 
 impl PendingFileDialog {
-    pub fn is_pending(&self) -> bool {
-        self.rx.is_some()
-    }
-
     pub fn open_files(&mut self, initial_dir: Option<&Path>) {
         if self.rx.is_some() {
             return;

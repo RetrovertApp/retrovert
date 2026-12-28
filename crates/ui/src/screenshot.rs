@@ -5,13 +5,19 @@ const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_ZLIB_BLOCK: usize = 65_535;
 const ADLER_MOD: u32 = 65_521;
 
+/// Borrowed RGB or RGBA pixel buffer for PNG encoding.
 pub struct FrameImage<'a> {
+    /// Image width in pixels.
     pub width: u32,
+    /// Image height in pixels.
     pub height: u32,
+    /// Bytes per pixel (`3` for RGB, `4` for RGBA).
     pub channels: usize,
+    /// Tightly packed row-major pixel data.
     pub pixels: &'a [u8],
 }
 
+/// Encodes `image` as an uncompressed PNG file at `path`.
 pub fn write_png(path: &Path, image: &FrameImage<'_>) -> Result<(), String> {
     if image.width == 0 || image.height == 0 {
         return Err("image dimensions must be non-zero".to_owned());
@@ -104,7 +110,7 @@ fn zlib_store(raw: &[u8]) -> Vec<u8> {
     while offset < raw.len() {
         let len = (raw.len() - offset).min(MAX_ZLIB_BLOCK);
         let is_final = u8::from(offset + len == raw.len());
-        let len_u16 = len as u16;
+        let len_u16 = u16::try_from(len).unwrap_or(u16::MAX);
         out.push(is_final);
         out.extend_from_slice(&len_u16.to_le_bytes());
         out.extend_from_slice(&(!len_u16).to_le_bytes());

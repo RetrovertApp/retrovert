@@ -7,27 +7,37 @@ use std::fmt;
 
 const FORMAT_VERSION: u32 = 2;
 
+/// Stable identifier for a stored playlist.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PlaylistId(u64);
 
 impl PlaylistId {
+    /// Wraps a raw numeric identifier.
+    #[must_use]
     pub const fn from_raw(value: u64) -> Self {
         Self(value)
     }
 
+    /// Returns the underlying numeric identifier.
+    #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
 }
 
+/// Stable identifier for an item within a playlist.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ItemId(u64);
 
 impl ItemId {
+    /// Wraps a raw numeric identifier.
+    #[must_use]
     pub const fn from_raw(value: u64) -> Self {
         Self(value)
     }
 
+    /// Returns the underlying numeric identifier.
+    #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -35,15 +45,22 @@ impl ItemId {
 
 /// Caller-owned fields accepted when an item is appended.
 pub struct ItemSpec<P> {
+    /// Host-defined media identity (for example, a file path or URI).
     pub identity: String,
+    /// Zero-based subsong index.
     pub subsong: u32,
+    /// Display title.
     pub title: String,
+    /// Display artist or composer.
     pub artist: String,
+    /// Track duration in milliseconds, or `0` if unknown.
     pub duration_ms: u32,
+    /// Host-defined payload attached to the item.
     pub payload: P,
 }
 
 impl<P> ItemSpec<P> {
+    /// Creates an item specification with empty metadata defaults.
     pub fn new(identity: impl Into<String>, payload: P) -> Self {
         Self {
             identity: identity.into(),
@@ -61,20 +78,29 @@ impl<P> ItemSpec<P> {
 pub struct Item<P> {
     #[serde(skip_serializing)]
     id: ItemId,
+    /// Host-defined media identity.
     pub identity: String,
+    /// Zero-based subsong index.
     pub subsong: u32,
+    /// Display title.
     pub title: String,
+    /// Display artist or composer.
     pub artist: String,
+    /// Track duration in milliseconds, or `0` if unknown.
     pub duration_ms: u32,
+    /// Host-defined payload attached to the item.
     pub payload: P,
 }
 
 impl<P> Item<P> {
+    /// Returns this item's stable identifier.
+    #[must_use]
     pub const fn id(&self) -> ItemId {
         self.id
     }
 }
 
+/// An ordered list of items and its revision tracking state.
 pub struct Playlist<P> {
     id: PlaylistId,
     name: Option<String>,
@@ -85,38 +111,56 @@ pub struct Playlist<P> {
 }
 
 impl<P> Playlist<P> {
+    /// Returns this playlist's stable identifier.
+    #[must_use]
     pub const fn id(&self) -> PlaylistId {
         self.id
     }
 
+    /// Returns the playlist name, or `None` if anonymous.
+    #[must_use]
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
+    /// Reports whether this playlist has no name.
+    #[must_use]
     pub fn is_anonymous(&self) -> bool {
         self.name.is_none()
     }
 
+    /// Returns the ordered slice of items in this playlist.
+    #[must_use]
     pub fn items(&self) -> &[Item<P>] {
         &self.items
     }
 
+    /// Looks up an item by its stable identifier.
+    #[must_use]
     pub fn item(&self, id: ItemId) -> Option<&Item<P>> {
         self.items.iter().find(|item| item.id == id)
     }
 
+    /// Monotonic counter incremented on every content or structure edit.
+    #[must_use]
     pub const fn content_revision(&self) -> u64 {
         self.content_revision
     }
 
+    /// Monotonic counter incremented on structural edits (rename, reorder, edit, remove).
+    #[must_use]
     pub const fn structure_revision(&self) -> u64 {
         self.structure_revision
     }
 
+    /// The last content revision acknowledged as saved.
+    #[must_use]
     pub const fn last_saved_revision(&self) -> u64 {
         self.last_saved_revision
     }
 
+    /// Reports whether unsaved changes exist.
+    #[must_use]
     pub const fn is_dirty(&self) -> bool {
         self.content_revision != self.last_saved_revision
     }
@@ -135,10 +179,13 @@ impl<P> Playlist<P> {
     }
 }
 
+/// Playback advancement mode for the active playlist cursor.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
+    /// Stop after the final item.
     #[default]
     Sequential,
+    /// Wrap to the first item after the final item.
     Loop,
 }
 
@@ -158,11 +205,16 @@ struct Cursor {
     current_removed: bool,
 }
 
+/// Errors returned when serializing or deserializing a playlist.
 #[derive(Debug)]
 pub enum PersistenceError {
+    /// JSON encoding or decoding failed.
     Json(serde_json::Error),
+    /// The persisted document used an unsupported format version.
     UnsupportedVersion(u32),
+    /// The requested playlist id does not exist in this engine.
     UnknownPlaylist,
+    /// The monotonic id counter overflowed.
     IdExhausted,
 }
 
@@ -239,26 +291,36 @@ impl<P> Default for Engine<P> {
 }
 
 impl<P> Engine<P> {
+    /// Creates an empty playlist engine.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Monotonic counter incremented on every engine mutation.
+    #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
+    /// Iterates over all stored playlists.
     pub fn playlists(&self) -> impl ExactSizeIterator<Item = &Playlist<P>> {
         self.playlists.iter()
     }
 
+    /// Looks up a stored playlist by id.
+    #[must_use]
     pub fn playlist(&self, id: PlaylistId) -> Option<&Playlist<P>> {
         self.playlists.iter().find(|playlist| playlist.id == id)
     }
 
+    /// Looks up a stored item by playlist and item id.
+    #[must_use]
     pub fn item(&self, playlist: PlaylistId, item: ItemId) -> Option<&Item<P>> {
         self.playlist(playlist)?.item(item)
     }
 
+    /// Creates a new empty playlist, returning its id.
     pub fn create(&mut self, name: Option<String>) -> Option<PlaylistId> {
         let id = self.mint_playlist_id()?;
         self.playlists.push(Playlist {
@@ -273,6 +335,7 @@ impl<P> Engine<P> {
         Some(id)
     }
 
+    /// Deletes a playlist by id, stopping playback if it was active.
     pub fn delete(&mut self, id: PlaylistId) -> bool {
         let Some(index) = self.playlist_index(id) else {
             return false;
@@ -285,6 +348,7 @@ impl<P> Engine<P> {
         true
     }
 
+    /// Renames a playlist, returning `true` if the name changed.
     pub fn rename(&mut self, id: PlaylistId, name: Option<String>) -> bool {
         let Some(index) = self.playlist_index(id) else {
             return false;
@@ -298,6 +362,7 @@ impl<P> Engine<P> {
         true
     }
 
+    /// Bumps structure revision without changing the playlist's dirty state.
     pub fn touch_structure_preserving_dirty(&mut self, id: PlaylistId) -> bool {
         let Some(index) = self.playlist_index(id) else {
             return false;
@@ -311,6 +376,7 @@ impl<P> Engine<P> {
         true
     }
 
+    /// Appends a new item to a playlist, returning its minted id.
     pub fn append(&mut self, playlist: PlaylistId, spec: ItemSpec<P>) -> Option<ItemId> {
         let index = self.playlist_index(playlist)?;
         let id = self.mint_item_id()?;
@@ -328,6 +394,7 @@ impl<P> Engine<P> {
         Some(id)
     }
 
+    /// Mutates an existing item in place and bumps structure revision.
     pub fn edit_item(
         &mut self,
         playlist: PlaylistId,
@@ -346,6 +413,7 @@ impl<P> Engine<P> {
         true
     }
 
+    /// Removes an item from a playlist, adjusting any active cursor.
     pub fn remove_item(&mut self, playlist: PlaylistId, item: ItemId) -> bool {
         let Some(playlist_index) = self.playlist_index(playlist) else {
             return false;
@@ -422,6 +490,7 @@ impl<P> Engine<P> {
         true
     }
 
+    /// Marks the playlist's current content revision as saved.
     pub fn mark_saved(&mut self, id: PlaylistId) -> bool {
         let Some(index) = self.playlist_index(id) else {
             return false;
@@ -447,6 +516,7 @@ impl<P> Engine<P> {
         true
     }
 
+    /// Starts playback on `playlist` from `from` (or the first item), resetting mode to sequential.
     pub fn start(&mut self, playlist: PlaylistId, from: Option<ItemId>) -> bool {
         let Some(stored) = self.playlist(playlist) else {
             return false;
@@ -478,6 +548,7 @@ impl<P> Engine<P> {
         true
     }
 
+    /// Stops playback and drops the active playlist if it was anonymous.
     pub fn stop(&mut self) {
         let Some(cursor) = self.cursor.take() else {
             return;
@@ -490,26 +561,37 @@ impl<P> Engine<P> {
         }
     }
 
+    /// Sets the playback advancement mode.
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
     }
 
+    /// Returns the current playback advancement mode.
+    #[must_use]
     pub const fn mode(&self) -> Mode {
         self.mode
     }
 
+    /// Reports whether a playback cursor is currently active.
+    #[must_use]
     pub fn is_playing(&self) -> bool {
         self.cursor.is_some()
     }
 
+    /// Returns the id of the active playlist, if any.
+    #[must_use]
     pub fn playing_playlist(&self) -> Option<PlaylistId> {
         self.cursor.as_ref().map(|cursor| cursor.playlist)
     }
 
+    /// Returns the id of the currently playing item, if any.
+    #[must_use]
     pub fn current_item_id(&self) -> Option<ItemId> {
         self.cursor.as_ref().and_then(|cursor| cursor.current)
     }
 
+    /// Returns the currently playing item, if any.
+    #[must_use]
     pub fn current(&self) -> Option<&Item<P>> {
         let cursor = self.cursor.as_ref()?;
         self.item(cursor.playlist, cursor.current?)
@@ -533,6 +615,7 @@ impl<P> Engine<P> {
         Some(&self.playlists[playlist_index].items[position])
     }
 
+    /// Queues advancement after the current item finishes normally.
     pub fn on_finished(&mut self) {
         let Some(cursor) = self.cursor.as_mut() else {
             return;
@@ -543,6 +626,7 @@ impl<P> Engine<P> {
         }
     }
 
+    /// Queues advancement after the current item fails, stopping on a full-loop failure.
     pub fn on_failed(&mut self) {
         let Some(cursor) = self.cursor.as_mut() else {
             return;
@@ -568,6 +652,7 @@ impl<P> Engine<P> {
         }
     }
 
+    /// Queues advancement to the next item.
     pub fn next(&mut self) {
         let Some(cursor) = self.cursor.as_mut() else {
             return;
@@ -578,6 +663,7 @@ impl<P> Engine<P> {
         }
     }
 
+    /// Queues movement to the previous item if one exists.
     pub fn previous(&mut self) {
         if self.previous_position().is_none() {
             return;
@@ -590,6 +676,8 @@ impl<P> Engine<P> {
         }
     }
 
+    /// Peeks at the next item that would play without advancing the cursor.
+    #[must_use]
     pub fn peek_next(&self) -> Option<&Item<P>> {
         let position = self.forward_position()?;
         let playlist = self.cursor.as_ref()?.playlist;
@@ -864,10 +952,7 @@ mod tests {
         let mut engine = Engine::new();
         let id = playlist(&mut engine, Some("revisions"));
         append(&mut engine, id, "serialized");
-        let serialized_revision = engine
-            .playlist(id)
-            .map(Playlist::content_revision)
-            .unwrap_or_default();
+        let serialized_revision = engine.playlist(id).map_or(0, Playlist::content_revision);
 
         append(&mut engine, id, "newer");
         assert!(engine.mark_revision_saved(id, serialized_revision));
@@ -1042,70 +1127,70 @@ mod tests {
         let mut engine = Engine::new();
 
         let pending = playlist(&mut engine, Some("pending"));
-        let a = append(&mut engine, pending, "a");
+        let first_pending = append(&mut engine, pending, "a");
         append(&mut engine, pending, "b");
-        let c = append(&mut engine, pending, "c");
-        assert!(engine.start(pending, Some(c)));
-        assert!(engine.remove_item(pending, a));
-        assert!(engine.move_item(pending, c, None));
+        let last_pending = append(&mut engine, pending, "c");
+        assert!(engine.start(pending, Some(last_pending)));
+        assert!(engine.remove_item(pending, first_pending));
+        assert!(engine.move_item(pending, last_pending, None));
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("c"));
 
         let move_to_front = playlist(&mut engine, Some("gap-front"));
         append(&mut engine, move_to_front, "a");
-        let b = append(&mut engine, move_to_front, "b");
-        let c = append(&mut engine, move_to_front, "c");
-        assert!(engine.start(move_to_front, Some(b)));
+        let mid_item = append(&mut engine, move_to_front, "b");
+        let tail_item = append(&mut engine, move_to_front, "c");
+        assert!(engine.start(move_to_front, Some(mid_item)));
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
-        assert!(engine.remove_item(move_to_front, b));
-        assert!(engine.move_item(move_to_front, c, None));
+        assert!(engine.remove_item(move_to_front, mid_item));
+        assert!(engine.move_item(move_to_front, tail_item, None));
         engine.on_finished();
         assert!(engine.poll().is_none());
 
         let move_successor = playlist(&mut engine, Some("gap-successor"));
         append(&mut engine, move_successor, "a");
-        let b = append(&mut engine, move_successor, "b");
-        let c = append(&mut engine, move_successor, "c");
-        let d = append(&mut engine, move_successor, "d");
-        assert!(engine.start(move_successor, Some(b)));
+        let second = append(&mut engine, move_successor, "b");
+        let third = append(&mut engine, move_successor, "c");
+        let fourth = append(&mut engine, move_successor, "d");
+        assert!(engine.start(move_successor, Some(second)));
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
-        assert!(engine.remove_item(move_successor, b));
-        assert!(engine.move_item(move_successor, c, Some(d)));
+        assert!(engine.remove_item(move_successor, second));
+        assert!(engine.move_item(move_successor, third, Some(fourth)));
         engine.on_finished();
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("d"));
 
         let move_into_gap = playlist(&mut engine, Some("gap-insert"));
-        let a = append(&mut engine, move_into_gap, "a");
-        let b = append(&mut engine, move_into_gap, "b");
+        let first_gap = append(&mut engine, move_into_gap, "a");
+        let second_gap = append(&mut engine, move_into_gap, "b");
         append(&mut engine, move_into_gap, "c");
-        let d = append(&mut engine, move_into_gap, "d");
-        assert!(engine.start(move_into_gap, Some(b)));
+        let fourth_gap = append(&mut engine, move_into_gap, "d");
+        assert!(engine.start(move_into_gap, Some(second_gap)));
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
-        assert!(engine.remove_item(move_into_gap, b));
-        assert!(engine.move_item(move_into_gap, d, Some(a)));
+        assert!(engine.remove_item(move_into_gap, second_gap));
+        assert!(engine.move_item(move_into_gap, fourth_gap, Some(first_gap)));
         engine.on_finished();
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("d"));
 
         let move_past_gap = playlist(&mut engine, Some("gap-cross"));
-        let a = append(&mut engine, move_past_gap, "a");
-        let b = append(&mut engine, move_past_gap, "b");
+        let cross_a = append(&mut engine, move_past_gap, "a");
+        let cross_b = append(&mut engine, move_past_gap, "b");
         append(&mut engine, move_past_gap, "c");
-        let d = append(&mut engine, move_past_gap, "d");
-        assert!(engine.start(move_past_gap, Some(b)));
+        let cross_d = append(&mut engine, move_past_gap, "d");
+        assert!(engine.start(move_past_gap, Some(cross_b)));
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
-        assert!(engine.remove_item(move_past_gap, b));
-        assert!(engine.move_item(move_past_gap, a, Some(d)));
+        assert!(engine.remove_item(move_past_gap, cross_b));
+        assert!(engine.move_item(move_past_gap, cross_a, Some(cross_d)));
         engine.on_finished();
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("c"));
 
         let move_before_gap = playlist(&mut engine, Some("gap-before-tie"));
-        let a = append(&mut engine, move_before_gap, "a");
-        let x = append(&mut engine, move_before_gap, "x");
-        let b = append(&mut engine, move_before_gap, "b");
+        let tie_a = append(&mut engine, move_before_gap, "a");
+        let tie_x = append(&mut engine, move_before_gap, "x");
+        let tie_b = append(&mut engine, move_before_gap, "b");
         append(&mut engine, move_before_gap, "c");
-        assert!(engine.start(move_before_gap, Some(b)));
+        assert!(engine.start(move_before_gap, Some(tie_b)));
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
-        assert!(engine.remove_item(move_before_gap, b));
-        assert!(engine.move_item(move_before_gap, a, Some(x)));
+        assert!(engine.remove_item(move_before_gap, tie_b));
+        assert!(engine.move_item(move_before_gap, tie_a, Some(tie_x)));
         engine.on_finished();
         assert_eq!(polled_identity(&mut engine).as_deref(), Some("c"));
 
@@ -1201,12 +1286,11 @@ mod tests {
             Ok(id) => id,
             Err(error) => panic!("deserialize: {error}"),
         };
-        let item = match engine
+        let Some(item) = engine
             .playlist(loaded_id)
             .and_then(|playlist| playlist.items().first())
-        {
-            Some(item) => item,
-            None => panic!("loaded item"),
+        else {
+            panic!("loaded item");
         };
         assert_eq!(
             engine.playlist(loaded_id).and_then(Playlist::name),

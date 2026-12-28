@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! The GitHub release host, against a socket.
 //!
 //! What matters here is the call sequence, which is where the safety of a

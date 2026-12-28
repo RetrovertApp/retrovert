@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! A root held by several people: what `init` writes for it, what it refuses,
 //! and that the real client library accepts the result.
 //!

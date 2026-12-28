@@ -24,4 +24,7 @@ pub use metadata::{
     MetaFile, Role, RoleAuthorization, RoleKeys, RoleName, Root, Signature, Signed, Snapshot,
     TargetFile, Targets, Timestamp,
 };
-pub use repository::{Channel, published_names, target_published_name, versioned_name};
+pub use repository::{
+    Channel, cache_key, channel_base_url, flat_name, published_names, target_published_name,
+    versioned_name,
+};

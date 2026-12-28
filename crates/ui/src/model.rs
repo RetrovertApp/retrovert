@@ -78,6 +78,7 @@ pub struct VoiceState {
     pub trace: ScopeTrace,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 pub struct UiSnapshot {
     pub tracks: Vec<TrackMeta>,
@@ -108,7 +109,7 @@ impl UiSnapshot {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum UiCommand {
     TogglePlayPause,
     Stop,
@@ -132,6 +133,7 @@ pub enum UiCommand {
 }
 
 #[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn format_time(seconds: f32) -> String {
     let total = seconds.max(0.0).floor() as u32;
     let mins = total / 60;

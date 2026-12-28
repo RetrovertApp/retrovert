@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! `pull` is how a machine that holds only the online keys learns what the
 //! channel currently says.
 //!

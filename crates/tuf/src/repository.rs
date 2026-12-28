@@ -3,6 +3,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use jiff::Timestamp;
+
 use crate::error::{Error, Result};
 use crate::metadata::RoleName;
 
@@ -41,6 +43,40 @@ pub fn target_published_name(target_path: &str, sha256_hex: &str) -> String {
         Some((dir, name)) => format!("{dir}/{sha256_hex}.{name}"),
         None => format!("{sha256_hex}.{target_path}"),
     }
+}
+
+/// Normalize a flat-channel base URL so it ends in exactly one `/` separator,
+/// preventing double slashes or missing separators when joining asset names.
+#[must_use]
+pub fn channel_base_url(base_url: &str) -> String {
+    format!("{}/", base_url.trim_end_matches('/'))
+}
+
+/// A query string that defeats edge caching for mutable TUF role names
+/// (`timestamp.json` and `root.json`), or an empty string for immutable
+/// consistent-snapshot names.
+///
+/// The local clock supplies a per-request nonce; nothing is verified against it.
+#[must_use]
+pub fn cache_key(name: &str) -> String {
+    let mutable = name == RoleName::Timestamp.file_name() || name == RoleName::Root.file_name();
+    if mutable {
+        format!("?t={}", Timestamp::now().as_nanosecond())
+    } else {
+        String::new()
+    }
+}
+
+/// Validate that `name` addresses a single asset under a flat channel base URL
+/// and cannot traverse directories or inject query/fragment components.
+pub fn flat_name(name: &str) -> Result<&str> {
+    let rejected = name.is_empty()
+        || name.contains(['/', '\\', '?', '#'])
+        || name.starts_with('.') && name.trim_start_matches('.').is_empty();
+    if rejected {
+        return Err(Error::InvalidFlatName(name.to_string()));
+    }
+    Ok(name)
 }
 
 /// A channel directory: `metadata/` beside `targets/`.
@@ -278,5 +314,44 @@ mod tests {
             .write_metadata("timestamp.json", b"payload")
             .expect_err("metadata directory was never created");
         assert!(!channel.metadata_dir().exists());
+    }
+
+    #[test]
+    fn a_base_url_ends_in_exactly_one_separator() {
+        for given in [
+            "https://host/download/dev/channel-metadata",
+            "https://host/download/dev/channel-metadata/",
+            "https://host/download/dev/channel-metadata///",
+        ] {
+            assert_eq!(
+                channel_base_url(given),
+                "https://host/download/dev/channel-metadata/"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_names_that_get_replaced_defeat_the_cache() {
+        for immutable in ["3.snapshot.json", "2.root.json", "ab12.manifest.json"] {
+            assert_eq!(cache_key(immutable), "", "{immutable} never changes");
+        }
+        for mutable in ["timestamp.json", "root.json"] {
+            assert!(cache_key(mutable).starts_with("?t="), "{mutable}");
+        }
+        assert_ne!(
+            cache_key("timestamp.json"),
+            cache_key("timestamp.json"),
+            "two polls must not share a cache entry"
+        );
+    }
+
+    #[test]
+    fn only_flat_asset_names_are_accepted() {
+        for name in ["timestamp.json", "3.snapshot.json", "ab12.manifest.json"] {
+            assert_eq!(flat_name(name).unwrap(), name);
+        }
+        for name in ["", ".", "..", "nested/manifest.json", "a\\b", "a?b", "a#b"] {
+            assert!(flat_name(name).is_err(), "{name:?} must be rejected");
+        }
     }
 }

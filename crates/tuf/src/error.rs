@@ -60,6 +60,11 @@ pub enum Error {
     #[error("expiry arithmetic failed: {0}")]
     Expiry(#[from] jiff::Error),
 
+    /// A channel asset name was empty or contained path, query, or fragment syntax
+    /// outside a flat namespace.
+    #[error("{0:?} does not name an asset on a flat channel")]
+    InvalidFlatName(String),
+
     /// A filesystem operation failed.
     #[error("{path}: {source}")]
     Io {

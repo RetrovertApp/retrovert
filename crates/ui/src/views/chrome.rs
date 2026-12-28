@@ -118,13 +118,7 @@ fn draw_catalog_pill(
     fonts: &UiFonts,
     commands: &mut Vec<UiCommand>,
 ) {
-    let (label, border, text_color) = if !catalog.store_enabled {
-        (
-            format!("Plugins: Local ({})", catalog.loaded_plugins),
-            p.border_subtle,
-            p.text_muted,
-        )
-    } else {
+    let (label, border, text_color) = if catalog.store_enabled {
         match catalog.phase {
             CatalogPhase::Checking => ("Plugins: Checking...".to_owned(), p.accent, p.text_primary),
             CatalogPhase::Applying => (
@@ -155,6 +149,12 @@ fn draw_catalog_pill(
                 }
             }
         }
+    } else {
+        (
+            format!("Plugins: Local ({})", catalog.loaded_plugins),
+            p.border_subtle,
+            p.text_muted,
+        )
     };
 
     if clickable_pill(
@@ -212,6 +212,7 @@ fn draw_nav_tab(label: &str, active: bool, p: &Palette, fonts: &UiFonts) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn draw_sub_bar(
     snap: &UiSnapshot,
     p: &Palette,
@@ -369,6 +370,7 @@ pub fn draw_sub_bar(
     );
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn draw_transport_bar(
     snap: &UiSnapshot,
     p: &Palette,
@@ -681,7 +683,7 @@ fn draw_transport_buttons(
                 RepeatMode::All => "ALL",
                 RepeatMode::One => "ONE",
             };
-            let (rep_bg, rep_border, rep_fg) = if snap.repeat == RepeatMode::Off {
+            let (repeat_fill, repeat_border, repeat_text) = if snap.repeat == RepeatMode::Off {
                 (Color::TRANSPARENT, Color::TRANSPARENT, p.text_muted)
             } else {
                 (p.accent_soft, p.accent, p.accent)
@@ -692,9 +694,9 @@ fn draw_transport_buttons(
                 PillStyle {
                     font: fonts.mono,
                     font_size: 10,
-                    bg: rep_bg,
-                    border: rep_border,
-                    text_color: rep_fg,
+                    bg: repeat_fill,
+                    border: repeat_border,
+                    text_color: repeat_text,
                     pad_h: 6,
                     pad_v: 3,
                     radius: 4.0,

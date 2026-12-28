@@ -162,7 +162,7 @@ impl ActivationLog {
     }
 
     /// Record that `refused` did not activate and `to` was reloaded.
-    pub(crate) fn fell_back(&mut self, refused: &str, to: &str, detail: String) {
+    pub(crate) fn fell_back(&mut self, refused: &str, to: &str, detail: &str) {
         self.record.attempting = None;
         self.push(
             EventKind::FellBack,
@@ -247,7 +247,7 @@ mod tests {
         let mut log = ActivationLog::load(path.clone());
         log.activated("gen-a");
         log.activated("gen-b");
-        log.fell_back("gen-c", "gen-b", "one library refused".to_string());
+        log.fell_back("gen-c", "gen-b", "one library refused");
 
         let reloaded = ActivationLog::load(path);
         assert_eq!(reloaded.active(), Some("gen-b"));

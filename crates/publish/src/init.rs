@@ -162,12 +162,10 @@ impl KeySet {
     fn authorizations(&self) -> Vec<RoleAuthorization> {
         let mut authorizations = vec![self.root.authorization()];
         authorizations.extend(ONLINE_ROLES.into_iter().map(|role| {
-            RoleAuthorization::single(
-                role,
-                self.get(role)
-                    .expect("an online role is always keyed here")
-                    .public(),
-            )
+            let Some(key) = self.get(role) else {
+                unreachable!("an online role is always keyed here");
+            };
+            RoleAuthorization::single(role, key.public())
         }));
         authorizations
     }

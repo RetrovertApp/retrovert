@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! Reading a channel over HTTP, against a socket.
 //!
 //! What matters here is the boundary behaviour a channel depends on and that no

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! Pushing a channel to a release host: what lands, in what order, and what a
 //! client sees when a run does not finish.
 //!

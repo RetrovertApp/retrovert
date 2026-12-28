@@ -21,8 +21,11 @@ const MONO_SYSTEM_FONTS: &[&str] = &[
     "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
 ];
 
+/// Loaded font handles and their backing VFS mounts.
 pub struct UiFonts {
+    /// Primary proportional UI font.
     pub ui: Option<FontId>,
+    /// Monospace font used for technical readouts and labels.
     pub mono: Option<FontId>,
     _mounts: Vec<OwnedMount>,
 }
@@ -51,6 +54,8 @@ fn find_system_font(candidates: &[&str], size_px: u16) -> Option<(FontId, OwnedM
         .find_map(|path| load_ttf_font(path, size_px))
 }
 
+/// Discovers and loads startup UI and monospace fonts.
+#[must_use]
 pub fn load_startup_fonts(explicit: Option<&Path>) -> UiFonts {
     let mut mounts = Vec::new();
 
@@ -65,11 +70,11 @@ pub fn load_startup_fonts(explicit: Option<&Path>) -> UiFonts {
 
     let ui = ui.or_else(|| {
         let id = Font::load_default(DEFAULT_FONT_SIZE_PX);
-        if id != FontId(0) {
+        if id == FontId(0) {
+            None
+        } else {
             Font::set(id);
             Some(id)
-        } else {
-            None
         }
     });
 

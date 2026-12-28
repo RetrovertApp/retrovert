@@ -11,20 +11,15 @@ name = "retrovert-ui"
 path = "src/main.rs"
 
 [dependencies]
-cpal = "0.15"
 flowi = { git = "https://github.com/emoon/flowi", rev = "dac8e70", features = ["static"] }
+playlist-engine.workspace = true
 retrovert-host.workspace = true
 retrovert-library.workspace = true
 retrovert-player.workspace = true
-retrovert-plugin-catalog = { path = "../catalog" }
-retrovert-present = { path = "../present" }
+retrovert-plugin-catalog.workspace = true
+retrovert-present.workspace = true
+retrovert-runtime.workspace = true
 rfd = "0.15"
 
-[lints.rust]
-unsafe_code = "forbid"
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true

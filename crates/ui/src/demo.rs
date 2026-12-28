@@ -77,7 +77,8 @@ impl DemoSession {
                 }
                 let rows_per_sec =
                     f32::from(self.snapshot.tracks[self.snapshot.current_track].bpm) / 15.0;
-                let total_rows = (self.snapshot.elapsed_sec * rows_per_sec) as u32;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let total_rows = (self.snapshot.elapsed_sec.max(0.0) * rows_per_sec) as u32;
                 self.snapshot.row = (total_rows % 64) as u8;
                 self.snapshot.order = ((total_rows / 64) % 16) as u8;
                 self.snapshot.pattern = self.snapshot.order;
@@ -134,8 +135,8 @@ impl DemoSession {
                 if let Some(track) = self.snapshot.active_track() {
                     let count = i32::from(track.subsong_count.max(1));
                     let cur = i32::from(self.snapshot.subsong.max(1)) - 1;
-                    let next = (cur + delta).rem_euclid(count) + 1;
-                    self.snapshot.subsong = next as u16;
+                    let next = u16::try_from((cur + delta).rem_euclid(count) + 1).unwrap_or(1);
+                    self.snapshot.subsong = next;
                     self.snapshot.elapsed_sec = 0.0;
                 }
             }
@@ -205,15 +206,17 @@ impl DemoSession {
                 voice.peak = 0.0;
                 continue;
             }
+            #[allow(clippy::cast_precision_loss)]
+            let voice_index = voice.index as f32;
             let anim_phase = if playing {
-                phase * (2.5 + voice.index as f32 * 0.7)
+                phase * (2.5 + voice_index * 0.7)
             } else {
                 0.0
             };
             fill_demo_wave(voice.index, anim_phase, &mut buf);
             voice.trace.fill(&buf);
             voice.peak = if playing {
-                0.55 + 0.35 * ((phase * 4.0 + voice.index as f32 * 1.7).sin().abs())
+                0.55 + 0.35 * ((phase * 4.0 + voice_index * 1.7).sin().abs())
             } else {
                 0.72
             };
@@ -221,6 +224,7 @@ impl DemoSession {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn fill_demo_wave(voice_idx: usize, phase: f32, out: &mut [f32]) {
     let n = out.len().max(1) as f32;
     match voice_idx % 3 {
@@ -269,24 +273,25 @@ fn build_voices(track: &TrackMeta, phase: f32) -> Vec<VoiceState> {
     let mut buf = [0.0_f32; SCOPE_POINTS];
     (0..count)
         .map(|i| {
-            let (label, note, freq_hz) = specs[i % specs.len()];
-            let mut trace = ScopeTrace::new(SCOPE_POINTS);
+            let (label, note_name, freq_hz) = specs[i % specs.len()];
+            let mut scope = ScopeTrace::new(SCOPE_POINTS);
             fill_demo_wave(i, phase, &mut buf);
-            trace.fill(&buf);
+            scope.fill(&buf);
             VoiceState {
                 index: i,
                 label: label.to_owned(),
-                note: note.to_owned(),
+                note: note_name.to_owned(),
                 freq_hz,
                 peak: 0.72,
                 muted: false,
                 solo: false,
-                trace,
+                trace: scope,
             }
         })
         .collect()
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn build_waveform_bars(seed: usize) -> Vec<f32> {
     (0..WAVEFORM_BARS)
         .map(|i| {
@@ -301,6 +306,7 @@ fn build_waveform_bars(seed: usize) -> Vec<f32> {
         .collect()
 }
 
+#[allow(clippy::too_many_lines)]
 fn demo_tracks() -> Vec<TrackMeta> {
     vec![
         TrackMeta {

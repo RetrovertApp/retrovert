@@ -49,13 +49,21 @@ const LOCK_FILE: &str = ".catalog.lock";
 /// fatal and lands in the activation record instead.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Constructing the underlying TUF updater failed.
     #[error("the updater could not be constructed")]
     Updater(#[source] retrovert_updater::Error),
+    /// Another process already holds the exclusive catalog lock.
     #[error("catalog root lock {} is already held by another instance", path.display())]
-    Locked { path: PathBuf },
+    Locked {
+        /// Path to the lock file that could not be acquired.
+        path: PathBuf,
+    },
+    /// Opening or locking the catalog lock file failed with an I/O error.
     #[error("could not acquire catalog root lock {}", path.display())]
     Lock {
+        /// Path to the lock file.
         path: PathBuf,
+        /// Underlying operating system error.
         #[source]
         source: std::io::Error,
     },
@@ -108,7 +116,7 @@ impl CatalogConfig {
             channel,
             embedded_root,
             target: target.into(),
-            check_interval: Duration::from_secs(60 * 60),
+            check_interval: Duration::from_hours(1),
             auto_apply: true,
             workers: WorkerConfig::default(),
         }
@@ -406,7 +414,7 @@ impl PluginCatalog {
         });
         if reloaded {
             self.log
-                .fell_back(refused, &previous, "the previous set was reloaded".into());
+                .fell_back(refused, &previous, "the previous set was reloaded");
         } else {
             log::error!("catalog: the previous generation {previous} would not reload");
             self.log
@@ -919,9 +927,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = catalog(dir.path());
 
-        let err = match PluginCatalog::new(catalog_config(dir.path())) {
-            Ok(_) => panic!("second catalog on locked root must fail"),
-            Err(err) => err,
+        let Err(err) = PluginCatalog::new(catalog_config(dir.path())) else {
+            panic!("second catalog on locked root must fail");
         };
         assert!(
             matches!(err, Error::Locked { ref path } if path == &dir.path().join(LOCK_FILE)),

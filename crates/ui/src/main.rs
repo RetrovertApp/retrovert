@@ -1,3 +1,5 @@
+//! Retrovert desktop UI binary entry point.
+
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};

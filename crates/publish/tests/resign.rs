@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! `resign` keeps a quiet channel verifiable.
 //!
 //! The scheduled job that runs it has one job and two constraints: the expiries

@@ -8,6 +8,7 @@ members = [
     "crates/present",
     "crates/playlist",
     "crates/publish",
+    "crates/runtime",
     "crates/tuf",
     "crates/ui",
     "crates/updater",
@@ -18,19 +19,26 @@ version = "0.1.0"
 repository = "https://github.com/RetrovertApp/retrovert"
 
 [workspace.dependencies]
+playlist-engine = { path = "crates/playlist" }
 retrovert-host = { git = "https://github.com/RetrovertApp/retrovert_api.git", rev = "36e0f66fa61e83d0532e1cce1c34b37c9a111a5b" }
 retrovert-library = { path = "crates/library" }
 retrovert-player = { path = "crates/player" }
+retrovert-plugin-catalog = { path = "crates/catalog" }
+retrovert-present = { path = "crates/present" }
+retrovert-runtime = { path = "crates/runtime" }
 retrovert-tuf = { path = "crates/tuf", version = "0.1.0" }
 retrovert-updater = { path = "crates/updater" }
 
 clap = { version = "4.6", features = ["derive"] }
+cpal = "0.15"
 ed25519-dalek = { version = "3.0", features = ["pem", "pkcs8", "zeroize"] }
 getrandom = "0.3"
 hex = "0.4"
 jiff = { version = "0.2", features = ["serde"] }
+log = "0.4"
 olpc-cjson = "0.1"
 pollster = "1.0"
+rtrb = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -42,7 +50,8 @@ zeroize = "1.8"
 
 [workspace.lints.rust]
 missing_docs = "warn"
-unsafe_code = "forbid"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -50,6 +59,9 @@ module_name_repetitions = "allow"
 # Every fallible function here fails for the reason its signature implies; a
 # boilerplate `# Errors` section per function would be noise, not documentation.
 missing_errors_doc = "allow"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
 
 [profile.release]
 debug = true

@@ -15,11 +15,10 @@
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use retrovert_tuf::RoleName;
+use retrovert_tuf::{RoleName, cache_key, channel_base_url};
 use sigstore_tuf::UpdaterConfig;
 
 use super::error::{Error, Result};
-use super::source;
 use crate::transport::Transport;
 
 /// Maximum tolerated divergence between the host's `Date` header and the local
@@ -89,7 +88,7 @@ impl HostDate {
         }
         Ok(Self {
             transport,
-            base: source::base_of(base_url),
+            base: channel_base_url(base_url),
         })
     }
 }
@@ -100,7 +99,7 @@ impl Clock for HostDate {
         // busts it. Re-reading a file the refresh is about to read anyway costs
         // less than reaching for a second endpoint whose clock nobody pinned.
         let name = RoleName::Timestamp.file_name();
-        let url = format!("{}{name}{}", self.base, source::cache_key(&name));
+        let url = format!("{}{name}{}", self.base, cache_key(&name));
         let limit =
             usize::try_from(UpdaterConfig::default().timestamp_max_length).unwrap_or(usize::MAX);
 

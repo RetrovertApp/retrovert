@@ -61,6 +61,7 @@ pub fn draw_sleeve_workspace(
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw_sleeve_card(
     snap: &UiSnapshot,
     track: &TrackMeta,
@@ -197,7 +198,7 @@ fn draw_sleeve_card(
 
                     spacer_grow();
 
-                    let (lp_label, lp_bg, lp_border, lp_fg) = if snap.lp_filter {
+                    let (lp_label, lp_fill, lp_border, lp_fg) = if snap.lp_filter {
                         ("LP FILT ON", p.accent_soft, p.accent, p.accent)
                     } else {
                         (
@@ -213,7 +214,7 @@ fn draw_sleeve_card(
                         PillStyle {
                             font: fonts.mono,
                             font_size: 10,
-                            bg: lp_bg,
+                            bg: lp_fill,
                             border: lp_border,
                             text_color: lp_fg,
                             pad_h: 10,
@@ -294,6 +295,7 @@ fn draw_voice_scopes_row(
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw_voice_card(
     voice: &VoiceState,
     p: &Palette,
@@ -342,7 +344,7 @@ fn draw_voice_card(
 
                     spacer_grow();
 
-                    let (s_bg, s_border, s_fg) = if voice.solo {
+                    let (solo_fill, solo_border, solo_text) = if voice.solo {
                         (p.accent_soft, p.accent, p.accent)
                     } else {
                         (p.card_elevated, p.border_subtle, p.text_muted)
@@ -353,9 +355,9 @@ fn draw_voice_card(
                         PillStyle {
                             font: fonts.mono,
                             font_size: 10,
-                            bg: s_bg,
-                            border: s_border,
-                            text_color: s_fg,
+                            bg: solo_fill,
+                            border: solo_border,
+                            text_color: solo_text,
                             pad_h: 6,
                             pad_v: 3,
                             radius: 4.0,
@@ -364,7 +366,7 @@ fn draw_voice_card(
                         commands.push(UiCommand::ToggleVoiceSolo(voice.index));
                     }
 
-                    let (m_bg, m_border, m_fg) = if voice.muted {
+                    let (mute_fill, mute_border, mute_text) = if voice.muted {
                         (
                             Color::rgba(239, 68, 68, 48),
                             Color::rgb(239, 68, 68),
@@ -379,9 +381,9 @@ fn draw_voice_card(
                         PillStyle {
                             font: fonts.mono,
                             font_size: 10,
-                            bg: m_bg,
-                            border: m_border,
-                            text_color: m_fg,
+                            bg: mute_fill,
+                            border: mute_border,
+                            text_color: mute_text,
                             pad_h: 6,
                             pad_v: 3,
                             radius: 4.0,
@@ -467,12 +469,12 @@ fn draw_voice_card(
 
 fn draw_scope_canvas(voice: &VoiceState, w: f32, h: f32, color: Color, p: &Palette) {
     // Faint oscilloscope grid
-    for i in 1..4 {
-        let gx = w * (i as f32 / 4.0);
+    for i in 1_u8..4 {
+        let gx = w * (f32::from(i) / 4.0);
         Painter::vline(gx, 0.0, h, p.scope_grid);
     }
-    for i in 1..4 {
-        let gy = h * (i as f32 / 4.0);
+    for i in 1_u8..4 {
+        let gy = h * (f32::from(i) / 4.0);
         Painter::hline(0.0, gy, w, p.scope_grid);
     }
 
@@ -505,6 +507,7 @@ fn draw_scope_canvas(voice: &VoiceState, w: f32, h: f32, color: Color, p: &Palet
     );
 }
 
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 fn draw_waveform_overview(
     snap: &UiSnapshot,
     track: &TrackMeta,

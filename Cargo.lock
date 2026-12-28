@@ -1961,12 +1961,10 @@ dependencies = [
 name = "retrovert-player-desktop"
 version = "0.1.0"
 dependencies = [
- "cpal",
  "env_logger",
- "log",
- "retrovert-host",
  "retrovert-player",
  "retrovert-plugin-catalog",
+ "retrovert-runtime",
 ]
 
 [[package]]
@@ -2010,6 +2008,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "retrovert-runtime"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "log",
+ "retrovert-host",
+ "retrovert-player",
+ "retrovert-plugin-catalog",
+ "rtrb",
+ "tempfile",
+]
+
+[[package]]
 name = "retrovert-tuf"
 version = "0.1.0"
 dependencies = [
@@ -2030,13 +2041,14 @@ dependencies = [
 name = "retrovert-ui"
 version = "0.1.0"
 dependencies = [
- "cpal",
  "flowi",
+ "playlist-engine",
  "retrovert-host",
  "retrovert-library",
  "retrovert-player",
  "retrovert-plugin-catalog",
  "retrovert-present",
+ "retrovert-runtime",
  "rfd",
 ]
 
@@ -2094,6 +2106,12 @@ dependencies = [
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rtrb"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
 
 [[package]]
 name = "rustc-hash"
