@@ -1,0 +1,147 @@
+/// Configuration for a 2D canvas layout region (`begin_canvas` / `end_canvas`).
+#[attributes(Copy, Default)]
+struct UiCanvasConfig {
+    /// Width in logical pixels (<= 0 grows to fill available space).
+    width: f32,
+    /// Height in logical pixels (<= 0 grows to fill available space).
+    height: f32,
+    /// Optional background fill color packed as 0xRRGGBBAA (0 for transparent).
+    bg_rgba: u32,
+}
+
+/// Axis-aligned rectangle in logical pixels relative to the active canvas container.
+#[attributes(Copy, Default)]
+struct UiRect {
+    /// Left edge in logical pixels.
+    x: f32,
+    /// Top edge in logical pixels.
+    y: f32,
+    /// Width in logical pixels.
+    w: f32,
+    /// Height in logical pixels.
+    h: f32,
+}
+
+/// 2D point in logical pixels relative to the active canvas container.
+#[attributes(Copy, Default)]
+struct UiPoint {
+    /// Horizontal position in logical pixels.
+    x: f32,
+    /// Vertical position in logical pixels.
+    y: f32,
+}
+
+/// Stroke style for rectangle outlines and polylines.
+#[attributes(Copy, Default)]
+struct UiStroke {
+    /// Stroke width in logical pixels.
+    width: f32,
+    /// Stroke color packed as 0xRRGGBBAA.
+    color_rgba: u32,
+}
+
+/// Horizontal or vertical 1px-aligned line descriptor relative to the active canvas container.
+#[attributes(Copy, Default)]
+struct UiAxisLine {
+    /// Start x coordinate in logical pixels.
+    x: f32,
+    /// Start y coordinate in logical pixels.
+    y: f32,
+    /// Line length in logical pixels.
+    length: f32,
+    /// Line color packed as 0xRRGGBBAA.
+    color_rgba: u32,
+}
+
+/// Descriptor for blitting an RGBA8 pixel buffer inside the active canvas (`blit_rgba` / `blit_rgba_at`).
+#[attributes(Copy, Default)]
+struct UiRgbaImageDesc {
+    /// Source width in pixels.
+    width: u32,
+    /// Source height in pixels.
+    height: u32,
+    /// Source row stride in bytes (0 or < width * 4 defaults to tightly packed `width * 4`).
+    stride_bytes: u32,
+    /// Optional display width in logical pixels (<= 0 uses source width or container fill).
+    display_width: f32,
+    /// Optional display height in logical pixels (<= 0 uses source height or container fill).
+    display_height: f32,
+    /// When true, scale the image to fill its parent container while preserving aspect ratio.
+    fill_container: bool,
+    /// When true, sample with nearest-neighbor filtering instead of linear filtering when scaled.
+    nearest_filter: bool,
+    /// Optional content generation tag (0 always copies; non-zero skips pixel copy when unchanged).
+    generation: u64,
+    /// Optional source sub-rectangle in source image pixels (`w <= 0` or `h <= 0` draws the full image).
+    src_rect: UiRect,
+}
+
+/// Modifier key bitflags reported in `UiCanvasInput.modifiers`.
+enum UiCanvasMod {
+    /// No modifier keys held.
+    None = 0,
+    /// Shift key held.
+    Shift = 1,
+    /// Control key held.
+    Ctrl = 2,
+    /// Alt / Option key held.
+    Alt = 4,
+    /// Super / Command / Windows key held.
+    Super = 8,
+}
+
+/// Per-frame pointer, wheel, and modifier state for a named interactive canvas (`begin_canvas`).
+#[attributes(Copy, Default)]
+struct UiCanvasInput {
+    /// Cursor x coordinate relative to the canvas origin in logical pixels.
+    cursor_x: f32,
+    /// Cursor y coordinate relative to the canvas origin in logical pixels.
+    cursor_y: f32,
+    /// Canvas width in logical pixels.
+    width: f32,
+    /// Canvas height in logical pixels.
+    height: f32,
+    /// Primary-button drag delta x in logical pixels this frame.
+    drag_dx: f32,
+    /// Primary-button drag delta y in logical pixels this frame.
+    drag_dy: f32,
+    /// Horizontal mouse wheel delta this frame while hovered.
+    wheel_dx: f32,
+    /// Vertical mouse wheel delta this frame while hovered.
+    wheel_dy: f32,
+    /// Held modifier key bitmask (`UiCanvasMod` flags).
+    modifiers: u32,
+    /// True when the cursor is over the canvas and not obscured.
+    hovered: bool,
+    /// True when the primary mouse button was clicked on the canvas this frame.
+    clicked: bool,
+    /// True when the secondary mouse button was clicked on the canvas this frame.
+    right_clicked: bool,
+    /// True while a primary-button drag originating on this canvas is active.
+    dragging: bool,
+    /// True when the primary mouse button was double-clicked on the canvas this frame.
+    double_clicked: bool,
+}
+
+/// Interactive 2D canvas, waveform polyline, and RGBA image blitting service (`retrovert.ui.canvas.v1`).
+#[vtable("retrovert.ui.canvas", version = 1)]
+api UiCanvas {
+    /// Opens a 2D canvas container and returns its per-frame input state.
+    [scope_begin] begin_canvas(id: String, config: UiCanvasConfig) -> UiCanvasInput
+    /// Closes the interactive 2D canvas container.
+    [scope_end] end_canvas()
+    /// Draws a filled rectangle relative to the active canvas container.
+    fill_rect(rect: UiRect, color_rgba: u32)
+    /// Draws a rectangle outline relative to the active canvas container.
+    stroke_rect(rect: UiRect, stroke: UiStroke)
+    /// Draws a 1px-aligned horizontal line relative to the active canvas container.
+    hline(line: UiAxisLine)
+    /// Draws a 1px-aligned vertical line relative to the active canvas container.
+    vline(line: UiAxisLine)
+    /// Draws a connected polyline (used for oscilloscope traces and envelopes).
+    polyline(points: [UiPoint], stroke: UiStroke)
+    /// Copies and displays an RGBA8 pixel buffer described by `desc`.
+    blit_rgba(desc: UiRgbaImageDesc, pixels: [u8])
+    /// Copies and displays an RGBA8 pixel buffer shifted by `(offset_x, offset_y)` logical pixels inside the clipped canvas.
+    blit_rgba_at(desc: UiRgbaImageDesc, offset_x: f32, offset_y: f32, pixels: [u8])
+}

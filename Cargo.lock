@@ -949,7 +949,7 @@ checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 [[package]]
 name = "flowi"
 version = "0.0.0"
-source = "git+https://github.com/emoon/flowi?rev=dac8e70#dac8e70daf893427903461a872cb1dfb01f20109"
+source = "git+https://github.com/emoon/flowi?rev=dc8352f#dc8352f128b94eca87a95df433693de2d5be9d17"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
@@ -963,12 +963,12 @@ dependencies = [
 [[package]]
 name = "flowi-service-api"
 version = "0.0.0"
-source = "git+https://github.com/emoon/flowi?rev=dac8e70#dac8e70daf893427903461a872cb1dfb01f20109"
+source = "git+https://github.com/emoon/flowi?rev=dc8352f#dc8352f128b94eca87a95df433693de2d5be9d17"
 
 [[package]]
 name = "flowi_macros"
 version = "0.0.0"
-source = "git+https://github.com/emoon/flowi?rev=dac8e70#dac8e70daf893427903461a872cb1dfb01f20109"
+source = "git+https://github.com/emoon/flowi?rev=dc8352f#dc8352f128b94eca87a95df433693de2d5be9d17"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1484,6 +1484,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "msg"
+version = "0.1.0"
+
+[[package]]
+name = "msgc"
+version = "0.1.0"
+dependencies = [
+ "msg",
+]
+
+[[package]]
 name = "ndk"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1949,6 +1960,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "retrovert-messages"
+version = "0.1.0"
+dependencies = [
+ "msg",
+ "msgc",
+]
+
+[[package]]
 name = "retrovert-player"
 version = "0.1.0"
 dependencies = [
@@ -2042,14 +2061,26 @@ name = "retrovert-ui"
 version = "0.1.0"
 dependencies = [
  "flowi",
+ "log",
+ "msg",
  "playlist-engine",
  "retrovert-host",
  "retrovert-library",
+ "retrovert-messages",
  "retrovert-player",
  "retrovert-plugin-catalog",
  "retrovert-present",
  "retrovert-runtime",
+ "retrovert-ui-service",
+ "retrovert-view-api",
  "rfd",
+]
+
+[[package]]
+name = "retrovert-ui-service"
+version = "0.1.0"
+dependencies = [
+ "retrovert-view-api",
 ]
 
 [[package]]
@@ -2067,6 +2098,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "ureq",
+]
+
+[[package]]
+name = "retrovert-view-api"
+version = "0.1.0"
+dependencies = [
+ "msg",
 ]
 
 [[package]]

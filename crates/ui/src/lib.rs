@@ -13,5 +13,12 @@ mod model;
 pub mod player_session;
 /// Headless PNG screenshot capture.
 pub mod screenshot;
+/// Host-side `flowi` adapters for `retrovert-ui-service`.
+#[allow(unsafe_code)]
+pub mod services;
+/// Message-passing session bridge connecting UI views to [`player_session::AudioSession`].
+#[allow(unsafe_code)]
+pub mod session;
 mod theme;
 mod views;
+pub use views::transport_plugin::TransportPluginView;

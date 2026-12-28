@@ -1,0 +1,180 @@
+/// Configuration for a virtualized uniform-height list (`begin_list` / `end_list`).
+#[attributes(Copy, Default)]
+struct UiListConfig {
+    /// Height of every row in logical pixels (<= 0 uses 24).
+    row_height: f32,
+    /// Vertical gap between rows in logical pixels (<= 0 uses 0).
+    gap: f32,
+}
+
+/// Visible row index range returned by `begin_list`.
+#[attributes(Copy, Default)]
+struct UiListRange {
+    /// First visible row index (inclusive).
+    start: u32,
+    /// One past the last visible row index (exclusive).
+    end: u32,
+    /// Total row count in the list.
+    total: u32,
+}
+
+/// Programmatic scroll action kind for `begin_list_with_scroll`.
+enum UiListScrollKind {
+    /// Preserve the user's current scroll position.
+    None = 0,
+    /// Position `row` at fractional viewport alignment `align` (0.0 = top, 0.5 = center, 1.0 = bottom).
+    ScrollToRow,
+    /// Scroll minimally only if `row` falls outside `[first_visible + margin_rows, last_visible - margin_rows]`.
+    EnsureVisible,
+}
+
+/// Programmatic scroll command passed to `begin_list_with_scroll`.
+#[attributes(Copy, Default)]
+struct UiListScrollCommand {
+    /// Scroll action kind (`UiListScrollKind` discriminant; unknown values are treated as `None`).
+    kind: u32,
+    /// Target row index for `ScrollToRow` or `EnsureVisible`.
+    row: u32,
+    /// Fractional viewport alignment for `ScrollToRow`.
+    align: f32,
+    /// Vertical margin in rows from top/bottom viewport edges for `EnsureVisible`.
+    margin_rows: u32,
+}
+
+/// Combined list layout config and programmatic scroll command for `begin_list_with_scroll`.
+#[attributes(Copy, Default)]
+struct UiListOpenConfig {
+    /// Row height and vertical gap configuration.
+    config: UiListConfig,
+    /// Programmatic scroll command applied before computing the visible range.
+    scroll: UiListScrollCommand,
+}
+
+/// Visible row range and viewport metrics returned by `begin_list_with_scroll`.
+#[attributes(Copy, Default)]
+struct UiListViewport {
+    /// First visible row index (inclusive).
+    start: u32,
+    /// One past the last visible row index (exclusive).
+    end: u32,
+    /// Total row count in the list.
+    total: u32,
+    /// Current vertical scroll offset in logical pixels.
+    scroll_offset_y: f32,
+    /// Current viewport height in logical pixels.
+    viewport_height: f32,
+    /// Index of the first row visible at the top of the viewport.
+    first_visible_row: u32,
+    /// Number of visible rows fitting in the viewport.
+    visible_row_count: u32,
+}
+
+/// Horizontal scrolling and pinned-gutter configuration for `begin_list_with_horizontal`.
+#[attributes(Copy, Default)]
+struct UiListHorizontalConfig {
+    /// Width of the horizontally pinned left gutter in logical pixels (<= 0 disables pinned gutter).
+    pinned_gutter_width: f32,
+    /// Whether to apply `scroll_to_x` programmatically this frame.
+    set_scroll_x: bool,
+    /// Total scrollable content width of the body column in logical pixels.
+    content_width: f64,
+    /// Target horizontal scroll offset in logical pixels when `set_scroll_x` is true.
+    scroll_to_x: f64,
+}
+
+/// Combined vertical and horizontal list open configuration for `begin_list_with_horizontal`.
+#[attributes(Copy, Default)]
+struct UiListHorizontalOpenConfig {
+    /// Vertical row config and programmatic scroll command.
+    open: UiListOpenConfig,
+    /// Horizontal scrolling and pinned left gutter configuration.
+    horizontal: UiListHorizontalConfig,
+}
+
+/// Visible row range and 2D viewport metrics returned by `begin_list_with_horizontal`.
+#[attributes(Copy, Default)]
+struct UiListHorizontalViewport {
+    /// Vertical visible range and scroll metrics.
+    viewport: UiListViewport,
+    /// Current visible width of the horizontally scrollable body column in logical pixels.
+    viewport_width: f32,
+    /// Measured monospace character advance in logical pixels (<= 0 when unavailable).
+    char_width: f32,
+    /// Current horizontal scroll offset in logical pixels.
+    scroll_offset_x: f64,
+}
+
+/// Visual state for a list row (`begin_item`).
+#[attributes(Copy, Default)]
+struct UiListRowStyle {
+    /// Whether the row is currently selected.
+    selected: bool,
+    /// Optional explicit background color packed as 0xRRGGBBAA (0 uses default/selection tint).
+    bg_rgba: u32,
+}
+
+/// Interaction result for a selectable list row (`begin_item`).
+#[attributes(Copy, Default)]
+struct UiListRowSignal {
+    /// Whether the row was clicked this frame.
+    clicked: bool,
+    /// Whether the row was double-clicked this frame.
+    double_clicked: bool,
+    /// Whether the row was right-clicked this frame.
+    right_clicked: bool,
+    /// Whether the cursor is over the row.
+    hovered: bool,
+}
+
+/// Interaction result for a selectable list row with a clickable pinned gutter.
+#[attributes(Copy, Default)]
+struct UiListRowGutterSignal {
+    /// Row body interaction signal.
+    row: UiListRowSignal,
+    /// Whether the pinned left gutter was clicked this frame.
+    gutter_clicked: bool,
+}
+
+/// Layout and styling parameters for a table column cell (`column_cell`).
+#[attributes(Copy, Default)]
+struct UiColumnCell {
+    /// Fixed cell width in logical pixels (<= 0 grows to fill remaining row width).
+    width: f32,
+    /// Optional text color packed as 0xRRGGBBAA (0 uses theme primary text color).
+    color_rgba: u32,
+}
+
+/// Virtualized lists, table columns, pinned gutters, and horizontal scrolling (`retrovert.ui.lists.v1`).
+#[vtable("retrovert.ui.lists", version = 1)]
+api UiLists {
+    /// Begins a virtualized uniform-height list and returns the visible `[start, end)` range.
+    [scope_begin] begin_list(id: String, total_count: u32, config: UiListConfig) -> UiListRange
+    /// Begins a virtualized uniform-height list with a programmatic scroll command and returns viewport metrics.
+    [scope_begin(end = end_list)] begin_list_with_scroll(id: String, total_count: u32, open: UiListOpenConfig) -> UiListViewport
+    /// Begins a virtualized uniform-height list with vertical and horizontal scroll plus optional pinned gutter.
+    [scope_begin(end = end_list)] begin_list_with_horizontal(id: String, total_count: u32, open: UiListHorizontalOpenConfig) -> UiListHorizontalViewport
+    /// Ends the virtualized list opened by `begin_list`, `begin_list_with_scroll`, or `begin_list_with_horizontal`.
+    [scope_end] end_list()
+    /// Opens a single row at `index` inside the active list and returns its click/hover signal.
+    [scope_begin] begin_item(index: u32, style: UiListRowStyle) -> UiListRowSignal
+    /// Opens a single row at `index` and reports pinned-gutter clicks distinctly from row body clicks.
+    [scope_begin(end = end_item)] begin_item_with_gutter(index: u32, style: UiListRowStyle) -> UiListRowGutterSignal
+    /// Closes the row opened by `begin_item` or `begin_item_with_gutter`.
+    [scope_end] end_item()
+    /// Draws a text cell inside the current row.
+    column_cell(cell: UiColumnCell, text: String)
+    /// Opens a multi-span column cell inside the current row.
+    [scope_begin] begin_column_cell(width: f32)
+    /// Closes the multi-span column cell opened by `begin_column_cell`.
+    [scope_end] end_column_cell()
+    /// Opens the horizontally pinned left gutter cell inside the current row.
+    [scope_begin] begin_pinned_gutter(bg_rgba: u32)
+    /// Closes the horizontally pinned left gutter cell opened by `begin_pinned_gutter`.
+    [scope_end] end_pinned_gutter()
+    /// Opens a horizontally scrollable multi-span column cell starting at `content_origin_x` in content space.
+    [scope_begin] begin_scrollable_column_cell(content_origin_x: f64)
+    /// Closes the horizontally scrollable column cell opened by `begin_scrollable_column_cell`.
+    [scope_end] end_scrollable_column_cell()
+    /// Draws a colored text span inside the active column cell, pinned gutter, or scrollable column cell.
+    column_span(text: String, color_rgba: u32)
+}

@@ -1,8 +1,11 @@
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use flowi::{grow, LayoutConfig, LayoutDirection, LayoutSizing};
+use flowi::{LayoutConfig, LayoutDirection, LayoutSizing, UiInput, grow};
 use playlist_engine::{Engine as PlaylistEngine, ItemId, ItemSpec, Mode, PlaylistId};
 use retrovert_present::ScopeTrace;
+use retrovert_ui_service::{AMBER_PALETTE, DARK_PALETTE};
+use retrovert_view_api::Services;
 
 use crate::assets::CoverAssets;
 use crate::demo::DemoSession;
@@ -11,8 +14,11 @@ use crate::font::UiFonts;
 use crate::model::{
     CoverArtKey, RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot, VoiceState,
 };
-use crate::player_session::{AudioSession, WorkerStatus};
-use crate::theme::{apply_flowi_theme, Palette};
+use crate::player_session::{AudioSession, SharedAudioFrame, WorkerStatus};
+use crate::services::HostServices;
+use crate::session::{SessionBridge, SessionCommand};
+use crate::theme::{Palette, apply_flowi_theme};
+use crate::views::transport_plugin::TransportPluginView;
 use crate::views::{chrome, container_auto, sleeve};
 
 const MAX_DISPLAY_VOICES: usize = 4;
@@ -34,6 +40,11 @@ pub struct RetrovertUi {
     active_mount_req_id: u64,
     handled_finish_req_id: u64,
     last_dir: Option<PathBuf>,
+    // Declared before `host_services` so the view drops before its borrowed service vtables.
+    transport_view: Option<TransportPluginView>,
+    transport_owner_id: NonZeroU64,
+    session_bridge: SessionBridge,
+    host_services: HostServices,
 }
 
 impl RetrovertUi {
@@ -45,6 +56,8 @@ impl RetrovertUi {
         audio: AudioSession,
         initial_files: Vec<PathBuf>,
     ) -> Self {
+        let host_services = HostServices::new();
+        let transport_view = create_transport_view(&host_services);
         let mut ui = Self {
             demo: DemoSession::new(),
             playlist_engine: PlaylistEngine::new(),
@@ -60,6 +73,10 @@ impl RetrovertUi {
             active_mount_req_id: 0,
             handled_finish_req_id: 0,
             last_dir: std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Music")),
+            transport_view,
+            transport_owner_id: NonZeroU64::MIN,
+            session_bridge: SessionBridge::new(),
+            host_services,
         };
         if !initial_files.is_empty() {
             ui.open_paths(initial_files);
@@ -147,9 +164,47 @@ impl RetrovertUi {
         }
 
         let catalog = self.audio.catalog_status();
+        let ui_palette = match theme_kind {
+            ThemeKind::RetroAmber => AMBER_PALETTE,
+            ThemeKind::Modern | ThemeKind::RetroFt2 => DARK_PALETTE,
+        };
+        let viewport_w = UiInput::viewport_size().x;
+        self.host_services
+            .prepare_frame(self.fonts.ui, self.fonts.mono, ui_palette, viewport_w);
+
+        if self.real_snapshot.is_some() {
+            let shared = self.audio.shared();
+            self.session_bridge.sync_status_from_audio(&shared);
+        } else {
+            let snap = self.demo.snapshot();
+            #[allow(clippy::cast_possible_truncation)]
+            let position_ms = (snap.elapsed_sec.max(0.0) * 1000.0) as i64;
+            let status = if snap.is_playing {
+                WorkerStatus::Playing
+            } else if snap.elapsed_sec > 0.0 {
+                WorkerStatus::Paused
+            } else {
+                WorkerStatus::Idle
+            };
+            let demo_frame = SharedAudioFrame {
+                status,
+                position_ms,
+                subsong: snap.subsong,
+                order: snap.order,
+                pattern: snap.pattern,
+                row: snap.row,
+                catalog: catalog.clone(),
+                ..SharedAudioFrame::default()
+            };
+            self.session_bridge.sync_status_from_audio(&demo_frame);
+        }
+
         let mut commands: Vec<UiCommand> = Vec::new();
         {
-            let snap = self.active_snapshot();
+            let snap = self
+                .real_snapshot
+                .as_ref()
+                .unwrap_or_else(|| self.demo.snapshot());
             container_auto(
                 LayoutConfig {
                     direction: LayoutDirection::TopToBottom,
@@ -170,6 +225,11 @@ impl RetrovertUi {
                         &self.assets,
                         &mut commands,
                     );
+                    if let Some(view) = self.transport_view.as_mut() {
+                        self.host_services.begin_view();
+                        self.session_bridge.run_view(view, self.transport_owner_id);
+                        self.host_services.end_view();
+                    }
                     chrome::draw_transport_bar(
                         snap,
                         &palette,
@@ -181,6 +241,9 @@ impl RetrovertUi {
             );
         }
 
+        for cmd in self.session_bridge.drain_commands() {
+            self.handle_session_command(cmd);
+        }
         for cmd in commands {
             self.handle_command(cmd);
         }
@@ -254,6 +317,23 @@ impl RetrovertUi {
             .and_then(|pl| pl.items().iter().position(|item| item.id() == item_id))
             .unwrap_or(0);
         self.mount_real_track(index, path, subsong_zero_based);
+    }
+
+    fn handle_session_command(&mut self, cmd: SessionCommand) {
+        match cmd {
+            SessionCommand::TogglePause => self.handle_command(UiCommand::TogglePlayPause),
+            SessionCommand::Stop => self.handle_command(UiCommand::Stop),
+            SessionCommand::SetVolume(vol) => self.handle_command(UiCommand::SetVolume(vol)),
+            SessionCommand::CheckCatalogUpdates => {
+                self.handle_command(UiCommand::CheckPluginUpdates);
+            }
+            SessionCommand::OpenTrack {
+                req_id,
+                path,
+                subsong,
+            } => self.audio.open(req_id, path, subsong),
+            SessionCommand::Seek(ms) => self.audio.seek_ms(ms),
+        }
     }
 
     fn handle_command(&mut self, cmd: UiCommand) {
@@ -359,11 +439,7 @@ impl RetrovertUi {
     fn handle_toggle_mute(&mut self) {
         let gain = if let Some(snap) = self.real_snapshot.as_mut() {
             snap.muted = !snap.muted;
-            if snap.muted {
-                0.0
-            } else {
-                snap.volume
-            }
+            if snap.muted { 0.0 } else { snap.volume }
         } else {
             0.0
         };
@@ -528,6 +604,16 @@ fn playlist_mode_for(repeat: RepeatMode) -> Mode {
         RepeatMode::All => Mode::Loop,
         RepeatMode::Off | RepeatMode::One => Mode::Sequential,
     }
+}
+
+#[allow(unsafe_code)]
+fn create_transport_view(host_services: &HostServices) -> Option<TransportPluginView> {
+    host_services.with_get_service(|get_service, ptr| {
+        // SAFETY: `get_service` and `ptr` stay valid until `host_services` is dropped, and
+        // `transport_view` is declared before `host_services` in `RetrovertUi` so it drops first.
+        let services = unsafe { Services::new(Some(get_service), ptr) };
+        TransportPluginView::create(&services)
+    })
 }
 
 fn wrapped_track_index(current: usize, len: usize, delta: isize) -> Option<usize> {

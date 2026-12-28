@@ -1,0 +1,618 @@
+//! Message-passing session bridge connecting `retrovert-messages` views to [`AudioSession`].
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::num::NonZeroU64;
+use std::path::PathBuf;
+use std::ptr;
+
+use msg::{Builder, Message};
+use retrovert_messages::{
+    CatalogPhase as MsgCatalogPhase, CatalogUpdated, CheckCatalogUpdates, OpenTrack, PlaybackState,
+    PlaybackStatus, RequestStatus, Seek, SetVolume, Stop, TogglePause, VizFrame,
+};
+use retrovert_view_api::ffi::{RvMessage, RvSession};
+use retrovert_view_api::{Queue, View, ViewSession, cast};
+
+use crate::player_session::{
+    AudioSession, CatalogPhase, CatalogStatus, SharedAudioFrame, WorkerStatus,
+};
+
+const MAX_VIEW_COMMANDS_PER_FRAME: usize = 256;
+const MAX_VIEW_COMMAND_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlaybackSnapshot {
+    status: WorkerStatus,
+    position_ms: i64,
+    duration_ms: i64,
+    subsong: u16,
+    subsong_count: u16,
+    order: u8,
+    pattern: u8,
+    row: u32,
+    error: Option<String>,
+}
+
+impl PlaybackSnapshot {
+    fn from_frame(frame: &SharedAudioFrame) -> Self {
+        Self {
+            status: frame.status,
+            position_ms: frame.position_ms,
+            duration_ms: frame.duration_ms,
+            subsong: frame.subsong,
+            subsong_count: frame.subsong_count,
+            order: frame.order,
+            pattern: frame.pattern,
+            row: frame.row,
+            error: frame.error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogSnapshot {
+    store_enabled: bool,
+    active_generation: Option<String>,
+    pending_generation: Option<String>,
+    phase: CatalogPhase,
+    progress_bits: u32,
+    loaded_plugins: usize,
+    last_error: Option<String>,
+}
+
+impl CatalogSnapshot {
+    fn from_status(status: &CatalogStatus) -> Self {
+        Self {
+            store_enabled: status.store_enabled,
+            active_generation: status.active_generation.clone(),
+            pending_generation: status.pending_generation.clone(),
+            phase: status.phase,
+            progress_bits: status.progress.to_bits(),
+            loaded_plugins: status.loaded_plugins,
+            last_error: status.last_error.clone(),
+        }
+    }
+}
+
+/// Retained `latest` and per-frame event store for Retrovert UI view plugins.
+#[derive(Default)]
+pub struct SessionBridge {
+    latest: HashMap<u64, Builder>,
+    frame_events: HashSet<u64>,
+    outbound: Queue,
+    pending_commands: Vec<SessionCommand>,
+    last_playback: Option<PlaybackSnapshot>,
+    last_catalog: Option<CatalogSnapshot>,
+}
+
+/// Decoded outbound command emitted by a UI view during [`SessionBridge::run_view`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionCommand {
+    /// Requests opening and mounting a track path at zero-based `subsong`.
+    OpenTrack {
+        /// Caller correlation id.
+        req_id: u64,
+        /// Track filesystem path.
+        path: PathBuf,
+        /// Zero-based subsong index.
+        subsong: u16,
+    },
+    /// Toggles playback pause/resume (or starts the selected track when stopped).
+    TogglePause,
+    /// Stops playback and resets the playhead.
+    Stop,
+    /// Seeks to `position_ms`.
+    Seek(i64),
+    /// Sets master gain in `0.0..=1.0`.
+    SetVolume(f32),
+    /// Triggers a plugin catalog update check.
+    CheckCatalogUpdates,
+}
+
+impl SessionBridge {
+    /// Creates an empty session bridge.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stores a serialized event payload as the latest occurrence of `M` for this frame.
+    pub fn publish<M: Message>(&mut self, fill: impl FnOnce(&mut Builder)) {
+        let id = M::message().id;
+        let entry = self.latest.entry(id).or_default();
+        entry.clear();
+        fill(entry);
+        self.frame_events.insert(id);
+    }
+
+    /// Returns the raw serialized bytes of the latest event matching `id`.
+    #[must_use]
+    pub fn latest_raw(&self, id: u64) -> Option<&[u8]> {
+        self.latest.get(&id).map(Builder::as_bytes)
+    }
+
+    /// Translates only playback and catalog status from `frame`, skipping `VizFrame` encoding.
+    pub fn sync_status_from_audio(&mut self, frame: &SharedAudioFrame) {
+        self.frame_events.clear();
+        self.sync_status_fields(frame);
+    }
+
+    /// Translates the current [`SharedAudioFrame`] into retained `rv.pdm` events.
+    pub fn sync_from_audio(&mut self, frame: &SharedAudioFrame) {
+        self.frame_events.clear();
+        self.sync_status_fields(frame);
+
+        if !frame.traces.is_empty() && frame.status == WorkerStatus::Playing {
+            let count = frame.traces.len();
+            self.publish::<VizFrame>(|b| {
+                let mut vf = VizFrame::write(b);
+                vf.position_ms(frame.position_ms)
+                    .order(frame.order)
+                    .pattern(frame.pattern)
+                    .row(frame.row);
+                let mut samples = Vec::new();
+                vf.channels(count, |idx, mut ch| {
+                    let name = frame.channel_names.get(idx).map_or("", String::as_str);
+                    let peak = frame.peaks.get(idx).copied().unwrap_or(0.0);
+                    samples.clear();
+                    if let Some(trace) = frame.traces.get(idx) {
+                        samples.extend(trace.points().iter().map(|p| p.y));
+                    }
+                    ch.name(name).peak(peak).samples(&samples);
+                });
+            });
+        } else {
+            let viz_id = VizFrame::message().id;
+            self.latest.remove(&viz_id);
+            self.frame_events.remove(&viz_id);
+        }
+    }
+
+    fn sync_status_fields(&mut self, frame: &SharedAudioFrame) {
+        let playback = PlaybackSnapshot::from_frame(frame);
+        if self.last_playback.as_ref() != Some(&playback) {
+            self.last_playback = Some(playback);
+            let state = match frame.status {
+                WorkerStatus::Idle => PlaybackState::Idle,
+                WorkerStatus::Playing => PlaybackState::Playing,
+                WorkerStatus::Paused => PlaybackState::Paused,
+                WorkerStatus::Finished => PlaybackState::Finished,
+                WorkerStatus::Error => PlaybackState::Error,
+            };
+            let err = frame.error.as_deref().unwrap_or("");
+            self.publish::<PlaybackStatus>(|b| {
+                PlaybackStatus::write(b)
+                    .state(state)
+                    .position_ms(frame.position_ms)
+                    .duration_ms(frame.duration_ms)
+                    .subsong(frame.subsong)
+                    .subsong_count(frame.subsong_count)
+                    .order(frame.order)
+                    .pattern(frame.pattern)
+                    .row(frame.row)
+                    .error(err);
+            });
+        }
+
+        let catalog = CatalogSnapshot::from_status(&frame.catalog);
+        if self.last_catalog.as_ref() != Some(&catalog) {
+            self.last_catalog = Some(catalog);
+            let phase = match frame.catalog.phase {
+                CatalogPhase::Idle => MsgCatalogPhase::Idle,
+                CatalogPhase::Checking => MsgCatalogPhase::Checking,
+                CatalogPhase::Applying => MsgCatalogPhase::Applying,
+            };
+            let active = frame.catalog.active_generation.as_deref().unwrap_or("");
+            let pending = frame.catalog.pending_generation.as_deref().unwrap_or("");
+            let err = frame.catalog.last_error.as_deref().unwrap_or("");
+            let loaded = u32::try_from(frame.catalog.loaded_plugins).unwrap_or(u32::MAX);
+            self.publish::<CatalogUpdated>(|b| {
+                CatalogUpdated::write(b)
+                    .store_enabled(frame.catalog.store_enabled)
+                    .active_generation(active)
+                    .pending_generation(pending)
+                    .phase(phase)
+                    .progress(frame.catalog.progress)
+                    .loaded_plugins(loaded)
+                    .last_error(err);
+            });
+        }
+    }
+
+    /// Runs a single frame of `view` against the retained events and collects outbound commands.
+    pub fn run_view<V: View>(&mut self, view: &mut V, owner_id: NonZeroU64) {
+        self.outbound.clear();
+        let mut bridge = ViewBridge {
+            latest: &self.latest,
+            frame_events: &self.frame_events,
+            outbound: &mut self.outbound,
+            outbound_bytes: 0,
+            overflow: false,
+        };
+        let raw_session = RvSession {
+            ctx: (&raw mut bridge).cast(),
+            latest: Some(bridge_latest),
+            send: Some(bridge_send),
+            event_at: Some(bridge_event_at),
+        };
+        // SAFETY: `raw_session` and `bridge` stay live and exclusively accessed on the UI thread
+        // for the duration of `view.update`.
+        let session = unsafe { ViewSession::from_raw(&raw_session, owner_id) };
+        view.update(&session);
+
+        if bridge.overflow {
+            log::warn!(
+                "view outbound command queue exceeded per-frame limit; dropping extra commands"
+            );
+        }
+        self.decode_outbound();
+    }
+
+    /// Drains decoded outbound view commands so the host can route them through UI/audio state.
+    pub fn drain_commands(&mut self) -> Vec<SessionCommand> {
+        std::mem::take(&mut self.pending_commands)
+    }
+
+    /// Drains decoded outbound view commands into `audio`.
+    pub fn flush_to_audio(&mut self, audio: &AudioSession) {
+        for cmd in self.drain_commands() {
+            match cmd {
+                SessionCommand::OpenTrack {
+                    req_id,
+                    path,
+                    subsong,
+                } => audio.open(req_id, path, subsong),
+                SessionCommand::TogglePause => audio.toggle_pause(),
+                SessionCommand::Stop => audio.stop(),
+                SessionCommand::Seek(ms) => audio.seek_ms(ms),
+                SessionCommand::SetVolume(gain) => audio.set_volume(gain),
+                SessionCommand::CheckCatalogUpdates => audio.check_plugin_updates(),
+            }
+        }
+    }
+
+    fn decode_outbound(&mut self) {
+        let mut rejected_count = 0usize;
+        let mut first_rejected_id = 0u64;
+        for (id, bytes) in self.outbound.iter() {
+            if let Some(cmd) = cast::<OpenTrack>(id, bytes) {
+                self.pending_commands.push(SessionCommand::OpenTrack {
+                    req_id: cmd.req_id(),
+                    path: PathBuf::from(cmd.path()),
+                    subsong: cmd.subsong(),
+                });
+            } else if cast::<TogglePause>(id, bytes).is_some() {
+                self.pending_commands.push(SessionCommand::TogglePause);
+            } else if cast::<Stop>(id, bytes).is_some() {
+                self.pending_commands.push(SessionCommand::Stop);
+            } else if let Some(cmd) = cast::<Seek>(id, bytes) {
+                self.pending_commands
+                    .push(SessionCommand::Seek(cmd.position_ms()));
+            } else if let Some(cmd) = cast::<SetVolume>(id, bytes) {
+                self.pending_commands
+                    .push(SessionCommand::SetVolume(cmd.gain()));
+            } else if cast::<CheckCatalogUpdates>(id, bytes).is_some() {
+                self.pending_commands
+                    .push(SessionCommand::CheckCatalogUpdates);
+            } else if cast::<RequestStatus>(id, bytes).is_some() {
+                self.last_playback = None;
+                self.last_catalog = None;
+            } else {
+                if rejected_count == 0 {
+                    first_rejected_id = id;
+                }
+                rejected_count += 1;
+            }
+        }
+        if rejected_count > 0 {
+            log::warn!(
+                "dropping {rejected_count} unknown or malformed outbound view command(s) (first id={first_rejected_id:#x})"
+            );
+        }
+        self.outbound.clear();
+    }
+}
+
+struct ViewBridge<'a> {
+    latest: &'a HashMap<u64, Builder>,
+    frame_events: &'a HashSet<u64>,
+    outbound: &'a mut Queue,
+    outbound_bytes: usize,
+    overflow: bool,
+}
+
+fn empty_message(id: u64) -> RvMessage {
+    RvMessage {
+        id,
+        data: ptr::null(),
+        len: 0,
+    }
+}
+
+unsafe extern "C" fn bridge_latest(ctx: *mut c_void, id: u64) -> RvMessage {
+    let ptr = ctx.cast::<ViewBridge<'_>>();
+    if ptr.is_null() || !ptr.is_aligned() {
+        return empty_message(id);
+    }
+    // SAFETY: `ctx` points to the live `ViewBridge` for the duration of `run_view`.
+    let bridge = unsafe { &*ptr };
+    match bridge.latest.get(&id) {
+        Some(builder) => {
+            let bytes = builder.as_bytes();
+            RvMessage {
+                id,
+                data: bytes.as_ptr(),
+                len: bytes.len() as u64,
+            }
+        }
+        None => empty_message(id),
+    }
+}
+
+unsafe extern "C" fn bridge_event_at(ctx: *mut c_void, id: u64, index: u64) -> RvMessage {
+    if index != 0 {
+        return empty_message(id);
+    }
+    let ptr = ctx.cast::<ViewBridge<'_>>();
+    if ptr.is_null() || !ptr.is_aligned() {
+        return empty_message(id);
+    }
+    // SAFETY: `ctx` points to the live `ViewBridge` for the duration of `run_view`.
+    let bridge = unsafe { &*ptr };
+    if !bridge.frame_events.contains(&id) {
+        return empty_message(id);
+    }
+    // SAFETY: forwards to `bridge_latest` with identical preconditions.
+    unsafe { bridge_latest(ctx, id) }
+}
+
+unsafe extern "C" fn bridge_send(ctx: *mut c_void, id: u64, data: *const u8, len: u64) {
+    let ptr = ctx.cast::<ViewBridge<'_>>();
+    if ptr.is_null() || !ptr.is_aligned() {
+        return;
+    }
+    // SAFETY: `ctx` points to the live `ViewBridge` for the duration of `run_view`.
+    let bridge = unsafe { &mut *ptr };
+    if bridge.overflow || bridge.outbound.len() >= MAX_VIEW_COMMANDS_PER_FRAME {
+        bridge.overflow = true;
+        return;
+    }
+    let Ok(byte_len) = usize::try_from(len) else {
+        bridge.overflow = true;
+        return;
+    };
+    let Some(new_total) = bridge.outbound_bytes.checked_add(byte_len) else {
+        bridge.overflow = true;
+        return;
+    };
+    if new_total > MAX_VIEW_COMMAND_BYTES || (byte_len > 0 && data.is_null()) {
+        bridge.overflow = true;
+        return;
+    }
+    let bytes = if byte_len == 0 {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `data` points to `byte_len` readable bytes for this call.
+        unsafe { std::slice::from_raw_parts(data, byte_len) }
+    };
+    bridge.outbound.push_raw(id, bytes);
+    bridge.outbound_bytes = new_total;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestView {
+        saw_playing: bool,
+    }
+
+    impl View for TestView {
+        fn update(&mut self, session: &ViewSession<'_>) {
+            if let Some(status) = session.latest::<PlaybackStatus>() {
+                self.saw_playing = status.state() == PlaybackState::Playing;
+                if self.saw_playing {
+                    session.send::<TogglePause>(|b| {
+                        TogglePause::write(b);
+                    });
+                    session.send::<Seek>(|b| {
+                        Seek::write(b).position_ms(4_000);
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_bridge_roundtrips_events_and_commands() {
+        let mut session = SessionBridge::new();
+        let frame = SharedAudioFrame {
+            status: WorkerStatus::Playing,
+            position_ms: 1_200,
+            duration_ms: 90_000,
+            ..SharedAudioFrame::default()
+        };
+        session.sync_from_audio(&frame);
+
+        let mut view = TestView { saw_playing: false };
+        let Some(owner) = NonZeroU64::new(1) else {
+            panic!("NonZeroU64::new(1) failed");
+        };
+        session.run_view(&mut view, owner);
+        assert!(view.saw_playing);
+        assert_eq!(
+            session.pending_commands,
+            vec![SessionCommand::TogglePause, SessionCommand::Seek(4_000)]
+        );
+    }
+
+    #[test]
+    fn sync_from_audio_republishes_changed_error_position_and_catalog_fields() {
+        let mut session = SessionBridge::new();
+        let mut frame = SharedAudioFrame {
+            status: WorkerStatus::Error,
+            error: Some("first error".to_owned()),
+            catalog: CatalogStatus {
+                phase: CatalogPhase::Applying,
+                progress: 0.25,
+                loaded_plugins: 2,
+                ..CatalogStatus::default()
+            },
+            ..SharedAudioFrame::default()
+        };
+        session.sync_from_audio(&frame);
+
+        let err1 = cast::<PlaybackStatus>(
+            PlaybackStatus::message().id,
+            session
+                .latest_raw(PlaybackStatus::message().id)
+                .unwrap_or(&[]),
+        )
+        .map(|s| s.error().to_owned());
+        assert_eq!(err1.as_deref(), Some("first error"));
+
+        frame.error = Some("second error".to_owned());
+        frame.row = 42;
+        frame.catalog.progress = 0.75;
+        frame.catalog.loaded_plugins = 5;
+        session.sync_from_audio(&frame);
+
+        let status = cast::<PlaybackStatus>(
+            PlaybackStatus::message().id,
+            session
+                .latest_raw(PlaybackStatus::message().id)
+                .unwrap_or(&[]),
+        );
+        assert_eq!(
+            status
+                .as_ref()
+                .map(retrovert_messages::PlaybackStatusView::error),
+            Some("second error")
+        );
+        assert_eq!(
+            status
+                .as_ref()
+                .map(retrovert_messages::PlaybackStatusView::row),
+            Some(42)
+        );
+
+        let catalog = cast::<CatalogUpdated>(
+            CatalogUpdated::message().id,
+            session
+                .latest_raw(CatalogUpdated::message().id)
+                .unwrap_or(&[]),
+        );
+        assert_eq!(
+            catalog
+                .as_ref()
+                .map(retrovert_messages::CatalogUpdatedView::loaded_plugins),
+            Some(5)
+        );
+        assert!(
+            catalog
+                .as_ref()
+                .is_some_and(|c| (c.progress() - 0.75).abs() < f32::EPSILON)
+        );
+    }
+
+    #[test]
+    fn sync_from_audio_clears_viz_frame_when_not_playing() {
+        use retrovert_present::ScopeTrace;
+
+        let mut session = SessionBridge::new();
+        let mut trace = ScopeTrace::new(4);
+        trace.fill(&[0.5, -0.5]);
+        let mut frame = SharedAudioFrame {
+            status: WorkerStatus::Playing,
+            traces: vec![trace],
+            channel_names: vec!["CH1".to_owned()],
+            peaks: vec![0.5],
+            ..SharedAudioFrame::default()
+        };
+        session.sync_from_audio(&frame);
+        assert!(session.latest_raw(VizFrame::message().id).is_some());
+
+        frame.status = WorkerStatus::Idle;
+        session.sync_from_audio(&frame);
+        assert!(session.latest_raw(VizFrame::message().id).is_none());
+    }
+
+    #[test]
+    fn event_at_only_returns_current_frame_events() {
+        struct ProbeView {
+            saw_latest: bool,
+            saw_event_at: bool,
+        }
+        impl View for ProbeView {
+            fn update(&mut self, session: &ViewSession<'_>) {
+                self.saw_latest = session.latest::<PlaybackStatus>().is_some();
+                self.saw_event_at = session.event_at::<PlaybackStatus>(0).is_some();
+            }
+        }
+
+        let mut session = SessionBridge::new();
+        let frame = SharedAudioFrame {
+            status: WorkerStatus::Playing,
+            position_ms: 100,
+            ..SharedAudioFrame::default()
+        };
+        let owner = NonZeroU64::new(1).unwrap_or(NonZeroU64::MIN);
+
+        session.sync_from_audio(&frame);
+        let mut v1 = ProbeView {
+            saw_latest: false,
+            saw_event_at: false,
+        };
+        session.run_view(&mut v1, owner);
+        assert!(v1.saw_latest);
+        assert!(v1.saw_event_at);
+
+        // Unchanged frame: `latest` remains retained, but `event_at(0)` must be empty.
+        session.sync_from_audio(&frame);
+        let mut v2 = ProbeView {
+            saw_latest: false,
+            saw_event_at: false,
+        };
+        session.run_view(&mut v2, owner);
+        assert!(v2.saw_latest);
+        assert!(!v2.saw_event_at);
+    }
+
+    #[test]
+    fn bridge_send_enforces_command_limit_and_handles_request_status() {
+        struct SpamView;
+        impl View for SpamView {
+            fn update(&mut self, session: &ViewSession<'_>) {
+                for _ in 0..(MAX_VIEW_COMMANDS_PER_FRAME + 10) {
+                    session.send::<TogglePause>(|b| {
+                        TogglePause::write(b);
+                    });
+                }
+            }
+        }
+        struct RequestView;
+        impl View for RequestView {
+            fn update(&mut self, session: &ViewSession<'_>) {
+                session.send::<RequestStatus>(|b| {
+                    RequestStatus::write(b);
+                });
+            }
+        }
+
+        let mut session = SessionBridge::new();
+        let owner = NonZeroU64::new(1).unwrap_or(NonZeroU64::MIN);
+        session.run_view(&mut SpamView, owner);
+        assert_eq!(session.pending_commands.len(), MAX_VIEW_COMMANDS_PER_FRAME);
+
+        session.pending_commands.clear();
+        let frame = SharedAudioFrame::default();
+        session.sync_from_audio(&frame);
+        assert!(session.last_playback.is_some());
+        assert!(session.last_catalog.is_some());
+
+        session.run_view(&mut RequestView, owner);
+        assert!(session.last_playback.is_none());
+        assert!(session.last_catalog.is_none());
+    }
+}

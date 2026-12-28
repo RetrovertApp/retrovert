@@ -1,0 +1,43 @@
+use crate::sys::UiPalette;
+
+pub const DARK_PALETTE: UiPalette = UiPalette {
+    surface_base: 0x0f11_15ff,
+    surface_elevated: 0x171b_22ff,
+    surface_overlay: 0x1f24_2eff,
+    surface_selected: 0x2632_45ff,
+    border: 0x2b32_40ff,
+    border_focus: 0x5ea1_ffff,
+    text_primary: 0xe6eb_f3ff,
+    text_secondary: 0x8f9a_adff,
+    accent: 0x45c4_a6ff,
+    accent_muted: 0x2b6e_61ff,
+    scope_trace: 0x62e6_c2ff,
+    scope_grid: 0x2229_36ff,
+    meter_ok: 0x3dcf_9aff,
+    meter_warn: 0xf2be_5cff,
+    meter_clip: 0xf25c_66ff,
+    tracker_cursor_bg: 0x2035_32ff,
+    error: 0xf26d_6dff,
+    warning: 0xf2be_5cff,
+};
+
+pub const AMBER_PALETTE: UiPalette = UiPalette {
+    surface_base: 0x120e_08ff,
+    surface_elevated: 0x1c15_0bff,
+    surface_overlay: 0x241b_0fff,
+    surface_selected: 0x3a28_10ff,
+    border: 0x4733_16ff,
+    border_focus: 0xffb3_47ff,
+    text_primary: 0xffd5_8eff,
+    text_secondary: 0xb38b_4dff,
+    accent: 0xffa6_2bff,
+    accent_muted: 0x7d4e_12ff,
+    scope_trace: 0xffbe_4fff,
+    scope_grid: 0x2e21_10ff,
+    meter_ok: 0xdca0_3aff,
+    meter_warn: 0xffc6_5cff,
+    meter_clip: 0xff5a_36ff,
+    tracker_cursor_bg: 0x3a26_0cff,
+    error: 0xff62_42ff,
+    warning: 0xffc6_5cff,
+};

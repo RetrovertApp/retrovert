@@ -1,0 +1,134 @@
+namespace rv
+
+/// High-level playback state reported by the audio worker.
+enum PlaybackState : u8 {
+    Idle = 0,
+    Loading = 1,
+    Playing = 2,
+    Paused = 3,
+    Finished = 4,
+    Error = 5,
+}
+
+/// High-level plugin catalog update phase.
+enum CatalogPhase : u8 {
+    Idle = 0,
+    Checking = 1,
+    Applying = 2,
+}
+
+/// Playlist repeat mode.
+enum RepeatMode : u8 {
+    Off = 0,
+    All = 1,
+    One = 2,
+}
+
+/// Per-channel oscilloscope trace samples and VU peak for one frame.
+struct ScopeChannel {
+    name: str,
+    peak: f32,
+    samples: [f32],
+}
+
+/// Static metadata describing a mounted track.
+struct TrackInfo {
+    path: str,
+    title: str,
+    artist: str,
+    group: str,
+    collection: str,
+    sound_chip: str,
+    platform: str,
+    format_ext: str,
+    plugin_name: str,
+    year: u16,
+    channels: u8,
+    subsong: u16,
+    subsong_count: u16,
+    duration_ms: i64,
+}
+
+/// Requests opening and playing `path` at zero-based `subsong`.
+command OpenTrack {
+    req_id: u64,
+    path: str,
+    subsong: u16,
+}
+
+/// Toggles between playing and paused states.
+command TogglePause {}
+
+/// Stops playback and unmounts the active track.
+command Stop {}
+
+/// Seeks the active track to `position_ms` milliseconds.
+command Seek {
+    position_ms: i64,
+}
+
+/// Sets output gain in `0.0..=1.0`.
+command SetVolume {
+    gain: f32,
+}
+
+/// Requests an immediate plugin catalog update check.
+command CheckCatalogUpdates {}
+
+/// Requests a full playback and catalog status snapshot.
+command RequestStatus {}
+
+/// Emitted once after the audio worker and plugin catalog initialize.
+event RuntimeInitialized {
+    store_enabled: bool,
+    loaded_plugins: u32,
+    catalog_error: str,
+    audio_device_error: str,
+}
+
+/// Emitted when a track mounts successfully.
+event TrackMounted {
+    req_id: u64,
+    track_rev: u64,
+    info: TrackInfo,
+}
+
+/// Emitted when opening a track fails.
+event MountError {
+    req_id: u64,
+    path: str,
+    message: str,
+}
+
+/// Emitted when playback state or playhead position changes.
+event PlaybackStatus {
+    state: PlaybackState,
+    position_ms: i64,
+    duration_ms: i64,
+    subsong: u16,
+    subsong_count: u16,
+    order: u8,
+    pattern: u8,
+    row: u32,
+    error: str,
+}
+
+/// Emitted when the plugin catalog state changes.
+event CatalogUpdated {
+    store_enabled: bool,
+    active_generation: str,
+    pending_generation: str,
+    phase: CatalogPhase,
+    progress: f32,
+    loaded_plugins: u32,
+    last_error: str,
+}
+
+/// Emitted at visualization cadence with per-channel scope and peak data.
+event VizFrame {
+    position_ms: i64,
+    order: u8,
+    pattern: u8,
+    row: u32,
+    channels: [ScopeChannel],
+}

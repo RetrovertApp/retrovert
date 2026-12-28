@@ -1,0 +1,223 @@
+/// Interaction result returned by a checkbox widget (`checkbox`).
+#[attributes(Copy, Default)]
+struct UiCheckboxResult {
+    /// Updated checkbox state after handling input this frame.
+    checked: bool,
+    /// True when the checkbox state changed this frame.
+    changed: bool,
+    /// True when the cursor is over the checkbox.
+    hovered: bool,
+    /// True when the checkbox has keyboard focus.
+    focused: bool,
+}
+
+/// Optional configuration for a single-line text input (`text_input_impl`).
+#[attributes(Copy, Default)]
+struct UiTextInputConfig {
+    /// Maximum length in bytes (`0` uses the caller buffer capacity).
+    max_length: u32,
+    /// Minimum width in logical pixels (`0` uses the host default).
+    min_width: f32,
+    /// Focuses the text input and selects all text on this frame when true.
+    request_focus: bool,
+    /// Removes border/background chrome for inline cell editing.
+    borderless: bool,
+}
+
+/// Initial length and options for a placeholder-enabled single-line text input.
+#[attributes(Copy, Default)]
+struct UiTextInputOptions {
+    /// Active initialized UTF-8 byte length stored in `buf`.
+    initial_len: u64,
+    /// Single-line text input configuration.
+    config: UiTextInputConfig,
+}
+
+/// Interaction result returned by a single-line text input.
+#[attributes(Copy, Default)]
+struct UiTextInputResult {
+    /// Active UTF-8 byte length stored in the caller buffer.
+    len: u64,
+    /// True when the caller buffer text changed this frame.
+    changed: bool,
+    /// True on the frame the user pressed Enter to submit.
+    submitted: bool,
+    /// True on the frame the user pressed Escape to cancel and revert.
+    cancelled: bool,
+    /// True when the text input holds keyboard focus.
+    focused: bool,
+}
+
+/// Configuration for a scoped popover overlay (`begin_popover`).
+#[attributes(Copy, Default)]
+struct UiPopoverConfig {
+    /// When true, anchor at explicit logical `(x, y)`; when false, anchor at the current cursor position.
+    has_position: bool,
+    /// Explicit logical X coordinate when `has_position` is true.
+    x: f32,
+    /// Explicit logical Y coordinate when `has_position` is true.
+    y: f32,
+    /// When true, captures pointer/keyboard input and auto-closes on Escape or outside click.
+    interactive: bool,
+    /// Optional uniform inner padding in logical pixels (`0.0` uses the default overlay card padding).
+    padding: f32,
+    /// Optional vertical gap between children in logical pixels (`0.0` uses the default overlay card gap).
+    gap: f32,
+}
+
+/// Configuration for an element-anchored scoped popover overlay (`begin_popover_anchored`).
+#[attributes(Copy, Default)]
+struct UiAnchoredPopoverConfig {
+    /// Optional string anchor name of a trigger widget emitted earlier in the current panel frame.
+    /// When empty, anchors to the most recently emitted widget in the current panel frame.
+    anchor: String,
+    /// Horizontal offset in logical pixels relative to the anchor's bottom-left corner.
+    offset_x: f32,
+    /// Vertical offset in logical pixels relative to the anchor's bottom-left corner.
+    offset_y: f32,
+    /// When true, captures pointer/keyboard input and auto-closes on Escape or outside click.
+    interactive: bool,
+}
+
+/// Optional configuration for a direct-selection dropdown (`dropdown_bytes_impl`).
+#[attributes(Copy, Default)]
+struct UiDropdownConfig {
+    /// Minimum width of the popup in logical pixels (`0` uses host default).
+    min_width: f32,
+    /// Optional fixed trigger width in logical pixels (`0` uses content-sized compact width).
+    width: f32,
+    /// Maximum visible option rows in the popup before scrolling (`0` uses host default).
+    max_visible_rows: i32,
+}
+
+/// Selected index and configuration for a direct-selection dropdown.
+#[attributes(Copy, Default)]
+struct UiDropdownOptions {
+    /// Initially selected option index (reset to `0` when out of range).
+    selected_index: i32,
+    /// Dropdown layout and popup configuration.
+    config: UiDropdownConfig,
+}
+
+/// Interaction result returned by a dropdown widget.
+#[attributes(Copy, Default)]
+struct UiDropdownResult {
+    /// Selected option index (reset to `0` when out of range).
+    selected_index: i32,
+    /// True when `selected_index` changed this frame.
+    changed: bool,
+    /// True while the dropdown popup is open.
+    is_open: bool,
+}
+
+/// State and interaction result returned by a collapsible section header.
+#[attributes(Copy, Default)]
+struct UiCollapsibleResult {
+    /// Updated expanded state after handling toggle input this frame.
+    expanded: bool,
+    /// True when `expanded` changed this frame.
+    changed: bool,
+    /// True when the cursor is over the header toggle area.
+    hovered: bool,
+    /// True when the header toggle area has keyboard focus.
+    focused: bool,
+}
+
+/// Configuration for a horizontal integer slider (`slider_int`).
+#[attributes(Copy, Default)]
+struct UiSliderIntConfig {
+    /// Inclusive minimum value.
+    min: i32,
+    /// Inclusive maximum value (clamped to `>= min`).
+    max: i32,
+    /// Keyboard / wheel step (`<= 0` uses step `1`).
+    step: i32,
+    /// Track thickness in logical pixels (`0.0` uses the host default).
+    track_height: f32,
+    /// Thumb diameter in logical pixels (`0.0` uses the host default).
+    thumb_size: f32,
+}
+
+/// Interaction result returned by a horizontal integer slider (`slider_int`).
+#[attributes(Copy, Default)]
+struct UiSliderIntResult {
+    /// Updated value clamped to `[min, max.max(min)]`.
+    value: i32,
+    /// True when `value` changed this frame.
+    changed: bool,
+    /// True when the cursor is over the slider.
+    hovered: bool,
+    /// True when the slider has keyboard focus.
+    focused: bool,
+}
+
+/// Configuration for a horizontal floating-point slider (`slider_float`), e.g. volume or seek.
+#[attributes(Copy, Default)]
+struct UiSliderFloatConfig {
+    /// Inclusive minimum value.
+    min: f32,
+    /// Inclusive maximum value (clamped to `>= min`).
+    max: f32,
+    /// Track thickness in logical pixels (`0.0` uses the host default).
+    track_height: f32,
+    /// Thumb diameter in logical pixels (`0.0` uses the host default).
+    thumb_size: f32,
+}
+
+/// Interaction result returned by a horizontal floating-point slider (`slider_float`).
+#[attributes(Copy, Default)]
+struct UiSliderFloatResult {
+    /// Updated value clamped to `[min, max.max(min)]`.
+    value: f32,
+    /// True when `value` changed this frame.
+    changed: bool,
+    /// True when the cursor is over the slider.
+    hovered: bool,
+    /// True when the slider has keyboard focus.
+    focused: bool,
+}
+
+/// Interactive value-control, input, overlay, collapsible, and context-menu widgets (`retrovert.ui.widgets.v1`).
+#[vtable("retrovert.ui.widgets", version = 1)]
+api UiWidgets {
+    /// Draws a checkbox and returns its updated state and interaction flags.
+    checkbox(label: String, checked: bool) -> UiCheckboxResult
+    /// Draws a single-line text input backed by a caller-owned UTF-8 readback buffer.
+    text_input_impl(label: String, [slice_mut(u8)] buf: *u8, buf_cap: u64, initial_len: u64, config: UiTextInputConfig) -> UiTextInputResult
+    /// Draws a single-line text input with dimmed placeholder text shown while empty.
+    text_input_placeholder_impl(label: String, placeholder: String, [slice_mut(u8)] buf: *u8, buf_cap: u64, options: UiTextInputOptions) -> UiTextInputResult
+    /// Draws a compact direct-selection dropdown (`options` holds `options_count` NUL-terminated UTF-8 strings).
+    dropdown_bytes_impl(label: String, options: [u8], options_count: u32, args: UiDropdownOptions) -> UiDropdownResult
+    /// Returns true when the host `Find` shortcut is pressed this frame in the focused view.
+    find_shortcut_pressed() -> bool
+    /// Displays a passthrough floating tooltip at the current cursor position.
+    tooltip(text: String)
+    /// Opens a scoped popover overlay anchored at the cursor or an explicit `(x, y)` position.
+    [scope_begin] begin_popover(config: UiPopoverConfig) -> bool
+    /// Opens a scoped popover overlay anchored beneath a trigger widget emitted earlier this frame.
+    [scope_begin(end = end_popover)] begin_popover_anchored(config: UiAnchoredPopoverConfig) -> bool
+    /// Closes the popover scope opened by `begin_popover` or `begin_popover_anchored`.
+    [scope_end] end_popover()
+    /// Opens the view-owned context menu named `id` at the current cursor position.
+    open_context_menu(id: String)
+    /// Begins a view-owned context menu scope if menu named `id` is currently open.
+    [scope_begin] begin_context_menu(id: String) -> bool
+    /// Draws an action item inside an open view-owned context menu and returns true when activated.
+    menu_item(label: String, disabled: bool) -> bool
+    /// Draws a horizontal separator line inside an open view-owned context menu.
+    menu_separator()
+    /// Ends the open view-owned context menu scope started by `begin_context_menu`.
+    [scope_end] end_context_menu()
+    /// Draws a compact collapsible accordion header and opens its right-aligned header slot scope.
+    [scope_begin] begin_collapsible_header(label: String, expanded: bool) -> UiCollapsibleResult
+    /// Closes the right-aligned header slot scope opened by `begin_collapsible_header`.
+    [scope_end] end_collapsible_header()
+    /// Opens a nested submenu row inside an open view-owned context menu.
+    [scope_begin] begin_submenu(label: String, disabled: bool) -> bool
+    /// Closes the nested submenu scope opened by `begin_submenu`.
+    [scope_end] end_submenu()
+    /// Draws a horizontal integer slider.
+    slider_int(label: String, value: i32, config: UiSliderIntConfig) -> UiSliderIntResult
+    /// Draws a horizontal floating-point slider (volume, seek, filter cutoff).
+    slider_float(label: String, value: f32, config: UiSliderFloatConfig) -> UiSliderFloatResult
+}

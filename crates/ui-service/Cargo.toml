@@ -1,0 +1,18 @@
+[package]
+name = "retrovert-ui-service"
+version.workspace = true
+repository.workspace = true
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+retrovert-view-api.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"

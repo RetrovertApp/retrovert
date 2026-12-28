@@ -11,14 +11,19 @@ name = "retrovert-ui"
 path = "src/main.rs"
 
 [dependencies]
-flowi = { git = "https://github.com/emoon/flowi", rev = "dac8e70", features = ["static"] }
+flowi = { git = "https://github.com/emoon/flowi", rev = "dc8352f", features = ["static"] }
+log.workspace = true
+msg.workspace = true
 playlist-engine.workspace = true
 retrovert-host.workspace = true
 retrovert-library.workspace = true
+retrovert-messages.workspace = true
 retrovert-player.workspace = true
 retrovert-plugin-catalog.workspace = true
 retrovert-present.workspace = true
 retrovert-runtime.workspace = true
+retrovert-ui-service.workspace = true
+retrovert-view-api.workspace = true
 rfd = "0.15"
 
 [lints]

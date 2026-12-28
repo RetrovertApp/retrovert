@@ -1,0 +1,274 @@
+/// Interaction result returned by interactive widgets.
+#[attributes(Copy, Default)]
+struct UiSignal {
+    /// Whether the widget was clicked or activated this frame.
+    clicked: bool,
+    /// Whether the cursor is over the widget.
+    hovered: bool,
+    /// Whether the widget has keyboard focus.
+    focused: bool,
+    /// Whether the user activated the widget with keyboard or gamepad.
+    activated: bool,
+    /// Whether the widget was double-clicked.
+    double_clicked: bool,
+    /// Whether the widget was right-clicked.
+    right_clicked: bool,
+    /// Whether the mouse button went down on the widget this frame.
+    pressed: bool,
+    /// Whether the mouse button was released on the widget this frame.
+    released: bool,
+}
+
+/// Semantic font slot selected by `UiTextConfig.font_role`.
+enum UiFontRole {
+    /// Primary UI sans-serif font.
+    Ui = 0,
+    /// Display or title typeface.
+    Display,
+    /// Fixed-width monospace font for counters, timecodes, and tracker grids.
+    Mono,
+}
+
+/// Optional configuration for a text widget.
+#[attributes(Copy, Default)]
+struct UiTextConfig {
+    /// RGBA color packed as 0xRRGGBBAA (0 uses the default foreground color).
+    color_rgba: u32,
+    /// Font size in logical pixels (0 uses the active font default).
+    font_size: f32,
+    /// Extra tracking between characters in logical pixels.
+    letter_spacing: f32,
+    /// Semantic font role (`UiFontRole` discriminant; unknown values default to `Ui`).
+    font_role: u32,
+    /// Single-line horizontal clip with ellipsis overflow instead of wrapping.
+    elide: bool,
+}
+
+/// Optional configuration for a layout container (`begin_row` / `begin_column`).
+#[attributes(Copy, Default)]
+struct UiContainerConfig {
+    /// Gap between children in logical pixels (0 uses default).
+    gap: f32,
+    /// Uniform padding inside the container in logical pixels.
+    padding: f32,
+}
+
+/// Axis sizing policy for `UiPanelConfig` and `UiScrollAreaConfig`.
+enum UiSizeMode {
+    /// Expands to fill remaining space along the axis.
+    Grow = 0,
+    /// Shrinks to fit child content along the axis.
+    Fit,
+    /// Uses the explicit logical-pixel dimension (`width` / `height`).
+    Fixed,
+}
+
+/// Child layout direction for `UiPanelConfig`.
+enum UiLayoutDirection {
+    /// Top-to-bottom column layout.
+    Column = 0,
+    /// Left-to-right row layout.
+    Row,
+}
+
+/// Parent container edge to which an overlay drawer attaches.
+enum UiDrawerEdge {
+    /// Right edge of the parent container.
+    Right = 0,
+    /// Left edge of the parent container.
+    Left,
+}
+
+/// Optional configuration for a sized layout panel (`begin_panel`).
+#[attributes(Copy, Default)]
+struct UiPanelConfig {
+    /// Layout direction (`UiLayoutDirection` discriminant; unknown values default to `Column`).
+    direction: u32,
+    /// Width sizing mode (`UiSizeMode` discriminant; unknown values default to `Grow`).
+    width_mode: u32,
+    /// Height sizing mode (`UiSizeMode` discriminant; unknown values default to `Grow`).
+    height_mode: u32,
+    /// Fixed width in logical pixels (used when `width_mode == UiSizeMode::Fixed`).
+    width: f32,
+    /// Fixed height in logical pixels (used when `height_mode == UiSizeMode::Fixed`).
+    height: f32,
+    /// Gap between children in logical pixels.
+    gap: f32,
+    /// Uniform padding inside the panel in logical pixels.
+    padding: f32,
+    /// Uniform corner radius in logical pixels.
+    corner_radius: f32,
+    /// Optional packed 0xRRGGBBAA background color (0 is transparent).
+    bg_rgba: u32,
+    /// Optional packed 0xRRGGBBAA 1px border color (0 draws no border).
+    border_rgba: u32,
+}
+
+/// Optional configuration for a vertical scroll area (`begin_scroll_area`).
+#[attributes(Copy, Default)]
+struct UiScrollAreaConfig {
+    /// Width sizing mode (`UiSizeMode` discriminant; unknown values default to `Grow`).
+    width_mode: u32,
+    /// Height sizing mode (`UiSizeMode` discriminant; unknown values default to `Grow`).
+    height_mode: u32,
+    /// Fixed width in logical pixels (used when `width_mode == UiSizeMode::Fixed`).
+    width: f32,
+    /// Fixed height in logical pixels (used when `height_mode == UiSizeMode::Fixed`).
+    height: f32,
+    /// Gap between children in logical pixels.
+    gap: f32,
+    /// Uniform padding inside the scroll area in logical pixels.
+    padding: f32,
+    /// Packed 0xRRGGBBAA background color (0 is transparent).
+    bg_rgba: u32,
+    /// Whether to display a vertical scrollbar when content overflows.
+    show_scrollbar: bool,
+}
+
+/// Optional configuration for a parent-attached floating overlay drawer (`begin_overlay_drawer`).
+#[attributes(Copy, Default)]
+struct UiOverlayDrawerConfig {
+    /// Parent edge attachment (`UiDrawerEdge` discriminant; unknown values default to `Right`).
+    edge: u32,
+    /// Fixed drawer width in logical pixels (`0` fits child content).
+    width: f32,
+    /// Gap between children in logical pixels.
+    gap: f32,
+    /// Uniform padding inside the drawer in logical pixels.
+    padding: f32,
+    /// Packed 0xRRGGBBAA background color (0 uses the theme overlay surface).
+    bg_rgba: u32,
+    /// Packed 0xRRGGBBAA 1px border color (0 uses the theme default border).
+    border_rgba: u32,
+}
+
+/// Semantic UI theme colors (0xRRGGBBAA) owned by the host.
+#[attributes(Copy, Default)]
+struct UiPalette {
+    /// Primary background canvas.
+    surface_base: u32,
+    /// Elevated panel/card surface.
+    surface_elevated: u32,
+    /// Overlay surface (popups, menus, modals).
+    surface_overlay: u32,
+    /// Selected row or active control surface.
+    surface_selected: u32,
+    /// Default hairline border color.
+    border: u32,
+    /// Focus ring or active border color.
+    border_focus: u32,
+    /// Primary foreground text color.
+    text_primary: u32,
+    /// Secondary/muted foreground text color.
+    text_secondary: u32,
+    /// Primary brand/playback accent color.
+    accent: u32,
+    /// Secondary highlight accent color.
+    accent_muted: u32,
+    /// Oscilloscope waveform trace color.
+    scope_trace: u32,
+    /// Oscilloscope baseline/grid color.
+    scope_grid: u32,
+    /// VU meter nominal level color.
+    meter_ok: u32,
+    /// VU meter peak/warning level color.
+    meter_warn: u32,
+    /// VU meter clip/error color.
+    meter_clip: u32,
+    /// Active tracker row highlight.
+    tracker_cursor_bg: u32,
+    /// Error status foreground color.
+    error: u32,
+    /// Warning status foreground color.
+    warning: u32,
+}
+
+/// Result status returned by `poll_file_picker`.
+enum UiFilePickerStatus {
+    /// No request with this id is known, or it was already consumed/cancelled.
+    Idle = 0,
+    /// Native file dialog is still open on a background thread.
+    Pending,
+    /// User selected a file; UTF-8 path bytes were written into the caller buffer.
+    Selected,
+    /// User cancelled or closed the dialog without selecting a file.
+    Cancelled,
+    /// Selected path did not fit in the caller buffer; `len` gives the required byte count.
+    BufferTooSmall,
+    /// Dialog failed to start or the selected path was not valid UTF-8.
+    Error,
+}
+
+/// Outcome returned by `poll_file_picker`.
+#[attributes(Copy, Default)]
+struct UiFilePickerResult {
+    /// Poll status (`UiFilePickerStatus` discriminant; unknown values are treated as `Error`).
+    status: u32,
+    /// Byte length written (on `Selected`) or required (on `BufferTooSmall`).
+    len: u64,
+}
+
+/// Core immediate-mode UI layout, text, buttons, clipboard, and file-picker service (`retrovert.ui.core.v1`).
+#[vtable("retrovert.ui.core", version = 1)]
+api UiCore {
+    /// Draws plain text in the theme's primary color.
+    text(text: String)
+    /// Draws text in an explicit 0xRRGGBBAA color (0 uses the default foreground color).
+    text_colored(text: String, color_rgba: u32)
+    /// Draws styled text using `config`.
+    text_styled_impl(text: String, config: UiTextConfig)
+    /// Draws monospace text in an explicit 0xRRGGBBAA color (0 uses the default foreground color).
+    text_mono_colored(text: String, color_rgba: u32)
+    /// Draws a push button and returns its interaction signal.
+    button(label: String) -> UiSignal
+    /// Draws a toggle push button styled as active when `selected` is true.
+    button_toggle(label: String, selected: bool) -> UiSignal
+    /// Opens a horizontal row layout container.
+    [scope_begin] begin_row(config: UiContainerConfig)
+    /// Closes the horizontal row layout container.
+    [scope_end] end_row()
+    /// Opens a vertical column layout container.
+    [scope_begin] begin_column(config: UiContainerConfig)
+    /// Closes the vertical column layout container.
+    [scope_end] end_column()
+    /// Opens a sized layout panel container.
+    [scope_begin] begin_panel(config: UiPanelConfig)
+    /// Closes the sized layout panel container.
+    [scope_end] end_panel()
+    /// Opens a vertical scroll area container.
+    [scope_begin] begin_scroll_area(config: UiScrollAreaConfig)
+    /// Closes the vertical scroll area container.
+    [scope_end] end_scroll_area()
+    /// Opens a parent-attached, pointer-capturing floating overlay drawer container.
+    [scope_begin] begin_overlay_drawer(config: UiOverlayDrawerConfig)
+    /// Closes the floating overlay drawer container.
+    [scope_end] end_overlay_drawer()
+    /// Adds a vertical spacing gap.
+    spacer()
+    /// Adds a flexible expanding spacer that fills remaining space along the parent layout axis.
+    flex_spacer()
+    /// Draws a horizontal separator line.
+    separator()
+    /// Returns the host's active semantic UI color palette.
+    palette() -> UiPalette
+    /// Returns the active panel content area width in logical pixels (0 if unavailable).
+    content_width() -> f32
+    /// Copies non-empty valid UTF-8 `text` to the system clipboard and returns true on success.
+    set_clipboard_text(text: String) -> bool
+    /// Returns the currently held keyboard modifier bitmask (`UiCanvasMod` flags).
+    key_modifiers() -> u32
+    /// Requests a non-blocking host file-picker dialog and returns a non-zero request id (0 if rejected or busy).
+    request_file_picker(title: String) -> u64
+    /// Polls a previously requested file-picker dialog; writes UTF-8 path bytes into `out_buf` on `Selected`.
+    poll_file_picker(request_id: u64, [slice_mut(u8)] out_buf: *u8, out_cap: u64) -> UiFilePickerResult
+    /// Pushes a string scope segment onto the widget identity stack.
+    [scope_begin(end = pop_id)] push_id(id: String)
+    /// Pushes an indexed `(name, index)` scope segment onto the widget identity stack.
+    [scope_begin(end = pop_id)] push_id_index(id: String, index: u32)
+    /// Pops the top scope segment from the widget identity stack.
+    [scope_end] pop_id()
+    /// Draws a push button with an explicit string identity (for dynamic labels) and returns its interaction signal.
+    button_named(id: String, label: String) -> UiSignal
+    /// Draws a toggle push button with an explicit string identity (for dynamic labels), styled as active when `selected` is true.
+    button_toggle_named(id: String, label: String, selected: bool) -> UiSignal
+}
