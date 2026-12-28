@@ -79,7 +79,7 @@ impl DemoSession {
                     f32::from(self.snapshot.tracks[self.snapshot.current_track].bpm) / 15.0;
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let total_rows = (self.snapshot.elapsed_sec.max(0.0) * rows_per_sec) as u32;
-                self.snapshot.row = (total_rows % 64) as u8;
+                self.snapshot.row = total_rows % 64;
                 self.snapshot.order = ((total_rows / 64) % 16) as u8;
                 self.snapshot.pattern = self.snapshot.order;
             }

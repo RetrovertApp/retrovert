@@ -87,7 +87,7 @@ pub struct UiSnapshot {
     pub elapsed_sec: f32,
     pub order: u8,
     pub pattern: u8,
-    pub row: u8,
+    pub row: u32,
     pub subsong: u16,
     pub lp_filter: bool,
     pub shuffle: bool,

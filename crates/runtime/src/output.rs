@@ -136,28 +136,135 @@ pub struct AudioOutput {
     _stream: cpal::Stream,
 }
 
+/// Preferred total device buffer size in frames.
+/// On ALSA, `cpal` 0.15 divides `Fixed(N)` into 4 periods (`N / 4` frames per
+/// callback): `1_024` requests a ~256-frame (~5.3 ms, ~187.5 Hz) period with
+/// ~21.3 ms total device slack, keeping scope updates smooth without starving
+/// non-realtime callback threads.
+const PREFERRED_BUFFER_FRAMES: u32 = 1_024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufferRangeSpec {
+    channels: u16,
+    sample_format: cpal::SampleFormat,
+    min_sample_rate: u32,
+    max_sample_rate: u32,
+    buffer_size: cpal::SupportedBufferSize,
+}
+
+fn select_buffer_size(
+    configs: impl IntoIterator<Item = BufferRangeSpec>,
+    sample_rate: u32,
+    channels: u16,
+    preferred_frames: u32,
+) -> cpal::BufferSize {
+    let fits = configs.into_iter().any(|cfg| {
+        cfg.channels == channels
+            && cfg.sample_format == cpal::SampleFormat::F32
+            && cfg.min_sample_rate <= sample_rate
+            && cfg.max_sample_rate >= sample_rate
+            && match cfg.buffer_size {
+                cpal::SupportedBufferSize::Range { min, max } => {
+                    min <= preferred_frames && preferred_frames <= max
+                }
+                cpal::SupportedBufferSize::Unknown => false,
+            }
+    });
+    if fits {
+        cpal::BufferSize::Fixed(preferred_frames)
+    } else {
+        cpal::BufferSize::Default
+    }
+}
+
+fn preferred_buffer_size(device: &cpal::Device) -> cpal::BufferSize {
+    let Ok(configs) = device.supported_output_configs() else {
+        return cpal::BufferSize::Default;
+    };
+    select_buffer_size(
+        configs.map(|cfg| BufferRangeSpec {
+            channels: cfg.channels(),
+            sample_format: cfg.sample_format(),
+            min_sample_rate: cfg.min_sample_rate().0,
+            max_sample_rate: cfg.max_sample_rate().0,
+            buffer_size: *cfg.buffer_size(),
+        }),
+        SAMPLE_RATE,
+        CHANNELS,
+        PREFERRED_BUFFER_FRAMES,
+    )
+}
+
+/// Holds the ring consumer inside a `cpal` callback closure and hands it back
+/// if `build_output_stream` fails and drops the closure. The real-time audio
+/// callback accesses `consumer` directly with no locking.
+struct RecoverableConsumer {
+    consumer: Option<AudioRingConsumer>,
+    return_slot: Arc<std::sync::Mutex<Option<AudioRingConsumer>>>,
+}
+
+impl Drop for RecoverableConsumer {
+    fn drop(&mut self) {
+        if let Some(consumer) = self.consumer.take()
+            && let Ok(mut slot) = self.return_slot.lock()
+        {
+            *slot = Some(consumer);
+        }
+    }
+}
+
+fn build_output_stream(
+    device: &cpal::Device,
+    buffer_size: cpal::BufferSize,
+    consumer: AudioRingConsumer,
+) -> Result<cpal::Stream, (cpal::BuildStreamError, Option<AudioRingConsumer>)> {
+    let config = cpal::StreamConfig {
+        channels: CHANNELS,
+        sample_rate: cpal::SampleRate(SAMPLE_RATE),
+        buffer_size,
+    };
+    let return_slot = Arc::new(std::sync::Mutex::new(None));
+    let mut held = RecoverableConsumer {
+        consumer: Some(consumer),
+        return_slot: Arc::clone(&return_slot),
+    };
+    match device.build_output_stream(
+        &config,
+        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            if let Some(consumer) = held.consumer.as_mut() {
+                consumer.fill_output(out);
+            }
+        },
+        |err| log::error!("audio output: {err}"),
+        None,
+    ) {
+        Ok(stream) => Ok(stream),
+        Err(err) => {
+            let recovered = return_slot.lock().ok().and_then(|mut slot| slot.take());
+            Err((err, recovered))
+        }
+    }
+}
+
 /// Opens the default `cpal` output device at [`SAMPLE_RATE`] / [`CHANNELS`] and
 /// moves `consumer` into the real-time callback.
-pub fn start_cpal_output(mut consumer: AudioRingConsumer) -> Result<AudioOutput, String> {
+pub fn start_cpal_output(consumer: AudioRingConsumer) -> Result<AudioOutput, String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
         .ok_or_else(|| "no default output device".to_owned())?;
-    let config = cpal::StreamConfig {
-        channels: CHANNELS,
-        sample_rate: cpal::SampleRate(SAMPLE_RATE),
-        buffer_size: cpal::BufferSize::Default,
+    let preferred = preferred_buffer_size(&device);
+    let stream = match build_output_stream(&device, preferred, consumer) {
+        Ok(stream) => stream,
+        Err((err, Some(recovered))) if !matches!(preferred, cpal::BufferSize::Default) => {
+            log::warn!(
+                "audio output: preferred buffer {preferred:?} rejected ({err}); retrying with default"
+            );
+            build_output_stream(&device, cpal::BufferSize::Default, recovered)
+                .map_err(|(default_err, _)| default_err.to_string())?
+        }
+        Err((err, _)) => return Err(err.to_string()),
     };
-    let stream = device
-        .build_output_stream(
-            &config,
-            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                consumer.fill_output(out);
-            },
-            |err| log::error!("audio output: {err}"),
-            None,
-        )
-        .map_err(|err| err.to_string())?;
     stream.play().map_err(|err| err.to_string())?;
     Ok(AudioOutput { _stream: stream })
 }
@@ -207,5 +314,108 @@ mod tests {
         let mut out2 = [0.0; 8];
         rx.fill_output(&mut out2);
         assert_eq!(out2, [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+    }
+
+    #[test]
+    fn select_buffer_size_requires_matching_f32_stereo_rate_and_range() {
+        let base = BufferRangeSpec {
+            channels: CHANNELS,
+            sample_format: cpal::SampleFormat::F32,
+            min_sample_rate: 44_100,
+            max_sample_rate: 96_000,
+            buffer_size: cpal::SupportedBufferSize::Range {
+                min: 256,
+                max: 4_096,
+            },
+        };
+        assert_eq!(
+            select_buffer_size([base], SAMPLE_RATE, CHANNELS, PREFERRED_BUFFER_FRAMES),
+            cpal::BufferSize::Fixed(PREFERRED_BUFFER_FRAMES)
+        );
+        assert_eq!(
+            select_buffer_size(
+                [BufferRangeSpec {
+                    buffer_size: cpal::SupportedBufferSize::Range {
+                        min: 2_048,
+                        max: 8_192,
+                    },
+                    ..base
+                }],
+                SAMPLE_RATE,
+                CHANNELS,
+                PREFERRED_BUFFER_FRAMES,
+            ),
+            cpal::BufferSize::Default
+        );
+        assert_eq!(
+            select_buffer_size(
+                [BufferRangeSpec {
+                    buffer_size: cpal::SupportedBufferSize::Unknown,
+                    ..base
+                }],
+                SAMPLE_RATE,
+                CHANNELS,
+                PREFERRED_BUFFER_FRAMES,
+            ),
+            cpal::BufferSize::Default
+        );
+        assert_eq!(
+            select_buffer_size(
+                [BufferRangeSpec {
+                    sample_format: cpal::SampleFormat::I16,
+                    ..base
+                }],
+                SAMPLE_RATE,
+                CHANNELS,
+                PREFERRED_BUFFER_FRAMES,
+            ),
+            cpal::BufferSize::Default
+        );
+        assert_eq!(
+            select_buffer_size(
+                [BufferRangeSpec {
+                    channels: 1,
+                    ..base
+                }],
+                SAMPLE_RATE,
+                CHANNELS,
+                PREFERRED_BUFFER_FRAMES,
+            ),
+            cpal::BufferSize::Default
+        );
+        assert_eq!(
+            select_buffer_size(
+                [BufferRangeSpec {
+                    min_sample_rate: 44_100,
+                    max_sample_rate: 44_100,
+                    ..base
+                }],
+                SAMPLE_RATE,
+                CHANNELS,
+                PREFERRED_BUFFER_FRAMES,
+            ),
+            cpal::BufferSize::Default
+        );
+    }
+
+    #[test]
+    fn recoverable_consumer_hands_back_connected_consumer_on_drop() {
+        let (mut tx, rx) = audio_ring(8);
+        tx.push_samples(&[0.25, -0.25], 1.0);
+        let return_slot = Arc::new(std::sync::Mutex::new(None));
+        let held = RecoverableConsumer {
+            consumer: Some(rx),
+            return_slot: Arc::clone(&return_slot),
+        };
+        drop(held);
+
+        let mut recovered = return_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("consumer should be returned on drop");
+        let mut out = [0.0; 2];
+        recovered.fill_output(&mut out);
+        assert_eq!(out, [0.25, -0.25]);
     }
 }

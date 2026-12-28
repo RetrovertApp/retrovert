@@ -1,16 +1,16 @@
 use flowi::{
-    element_state, fit, fixed, grow, BorderWidthConfig, Color, CornerRadius, Image, Item,
-    ItemFlags, LayoutAlignmentX, LayoutAlignmentY, LayoutBorder, LayoutChildAlignment,
-    LayoutConfig, LayoutDirection, LayoutPadding, LayoutSizing, Painter, PainterImage, UiInput,
+    BorderWidthConfig, Color, CornerRadius, Image, Item, ItemFlags, LayoutAlignmentX,
+    LayoutAlignmentY, LayoutBorder, LayoutChildAlignment, LayoutConfig, LayoutDirection,
+    LayoutPadding, LayoutSizing, Painter, PainterImage, UiInput, element_state, fit, fixed, grow,
 };
 
 use crate::assets::CoverAssets;
 use crate::font::UiFonts;
-use crate::model::{format_time, NowPlayingLayout, RepeatMode, ThemeKind, UiCommand, UiSnapshot};
+use crate::model::{NowPlayingLayout, RepeatMode, ThemeKind, UiCommand, UiSnapshot, format_time};
 use crate::player_session::{CatalogPhase, CatalogStatus};
 use crate::theme::Palette;
 use crate::views::{
-    clickable_pill, container, container_auto, spacer_grow, text_tracked, text_ui, PillStyle,
+    PillStyle, clickable_pill, container, container_auto, spacer_grow, text_tracked, text_ui,
 };
 
 pub fn draw_top_bar(

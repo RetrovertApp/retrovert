@@ -321,6 +321,18 @@ fn sanitize_gain(gain: f32) -> f32 {
     }
 }
 
+/// Maximum pattern rows allocated for visualization snapshots.
+/// `retrovert-host`'s default of 64 rejects XM/IT/MPTM patterns (e.g. 128–1024 rows),
+/// which aborts the entire `capture()` call and freezes scopes.
+const PATTERN_ROW_BUDGET: u32 = 1_024;
+
+fn visualization_config() -> VisualizationConfig {
+    VisualizationConfig {
+        pattern_row_budget: PATTERN_ROW_BUDGET,
+        ..VisualizationConfig::default()
+    }
+}
+
 fn init_backend_and_catalog(
     source: &PluginSource,
 ) -> Result<(PlayerBackend, Option<PluginCatalog>, usize, Option<String>), String> {
@@ -328,15 +340,11 @@ fn init_backend_and_catalog(
         sample_rate: SAMPLE_RATE,
         channels: u32::from(CHANNELS),
     };
+    let viz_config = visualization_config();
     let open_local = |dirs: &[PathBuf], err: Option<String>| {
         let plugin_files = discover_plugin_files(dirs);
         let count = plugin_files.len();
-        let backend = PlayerBackend::new(
-            &plugin_files,
-            VisualizationConfig::default(),
-            format,
-            MAX_FRAMES,
-        );
+        let backend = PlayerBackend::new(&plugin_files, viz_config, format, MAX_FRAMES);
         Ok((backend, None, count, err))
     };
     match source {
@@ -362,8 +370,7 @@ fn init_backend_and_catalog(
             config.auto_apply = *auto_apply;
             match PluginCatalog::new(config) {
                 Ok(catalog) => {
-                    let backend =
-                        PlayerBackend::new(&[], VisualizationConfig::default(), format, MAX_FRAMES);
+                    let backend = PlayerBackend::new(&[], viz_config, format, MAX_FRAMES);
                     Ok((backend, Some(catalog), 0, None))
                 }
                 Err(err) => {
@@ -417,6 +424,7 @@ fn worker_loop(
     });
 
     let mut viz_snapshot: Option<VizSnapshot> = None;
+    let mut capture_failed = false;
     let mut draining_finish = false;
     let mut pacer = Pacer::new();
     let mut last_capture = Instant::now();
@@ -460,9 +468,7 @@ fn worker_loop(
                     subsong,
                 } => {
                     draining_finish = false;
-                    if let Some(producer) = ring.as_mut() {
-                        producer.clear();
-                    }
+                    clear_ring(&mut ring);
                     pacer.reset();
                     viz_snapshot = mount_track(
                         &mut backend,
@@ -471,14 +477,16 @@ fn worker_loop(
                         req_id,
                         &path,
                         subsong,
+                        config.capture_interval.is_some(),
                     );
+                    capture_failed = false;
                 }
                 WorkerCmd::TogglePause => {
                     if let Some(playing) = backend.toggle_pause() {
                         if playing {
                             pacer.reset();
-                        } else if let Some(producer) = ring.as_mut() {
-                            producer.clear();
+                        } else {
+                            clear_ring(&mut ring);
                         }
                         observer.on_pause_changed(playing);
                     }
@@ -487,9 +495,7 @@ fn worker_loop(
                     draining_finish = false;
                     backend.close();
                     viz_snapshot = None;
-                    if let Some(producer) = ring.as_mut() {
-                        producer.clear();
-                    }
+                    clear_ring(&mut ring);
                     observer.on_stopped();
                 }
                 WorkerCmd::SeekMs(ms) => {
@@ -518,9 +524,7 @@ fn worker_loop(
                 }
                 WorkerCmd::Quit => {
                     backend.close();
-                    if let Some(producer) = ring.as_mut() {
-                        producer.clear();
-                    }
+                    clear_ring(&mut ring);
                     return;
                 }
             }
@@ -575,9 +579,7 @@ fn worker_loop(
                     }
                 }
                 Err(err) => {
-                    if let Some(producer) = ring.as_mut() {
-                        producer.clear();
-                    }
+                    clear_ring(&mut ring);
                     backend.close();
                     viz_snapshot = None;
                     observer.on_decode_error(&err);
@@ -597,15 +599,55 @@ fn worker_loop(
                 && last_capture.elapsed() >= interval
             {
                 last_capture = Instant::now();
-                let captured = viz_snapshot
-                    .as_mut()
-                    .and_then(|snap| backend.capture(snap).ok().map(|()| &*snap));
+                let captured = viz_snapshot.as_mut().and_then(|snap| {
+                    record_capture_result(backend.capture(snap), &mut capture_failed, |msg| {
+                        log::warn!("{msg}");
+                    })
+                    .then_some(&*snap)
+                });
                 observer.on_capture(backend.position_ms(), captured);
             }
         }
 
         if draining_finish || backend.status() == PlaybackStatus::Playing {
             thread::sleep(WORKER_SLEEP);
+        }
+    }
+}
+
+fn clear_ring(ring: &mut Option<AudioRingProducer>) {
+    if let Some(producer) = ring.as_mut() {
+        producer.clear();
+    }
+}
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
+fn record_capture_result(
+    result: Result<(), BackendError>,
+    capture_failed: &mut bool,
+    mut on_error: impl FnMut(String),
+) -> bool {
+    match result {
+        Ok(()) => {
+            *capture_failed = false;
+            true
+        }
+        Err(err) => {
+            if !*capture_failed {
+                on_error(format_error_chain(&err));
+                *capture_failed = true;
+            }
+            false
         }
     }
 }
@@ -621,9 +663,7 @@ fn apply_seek(
     let reached = backend.seek(ms);
     if reached.is_some() {
         *draining_finish = false;
-        if let Some(producer) = ring.as_mut() {
-            producer.clear();
-        }
+        clear_ring(ring);
         pacer.reset();
     }
     observer.on_seeked(ms, reached, backend.plugin_name());
@@ -636,6 +676,7 @@ fn mount_track(
     req_id: u64,
     path: &Path,
     subsong: u16,
+    allocate_snapshot: bool,
 ) -> Option<VizSnapshot> {
     let (mount_result, active_generation) = if let Some(cat) = catalog {
         let res = cat.mount(backend, path, subsong);
@@ -654,9 +695,19 @@ fn mount_track(
     let plugin_name = backend.plugin_name().to_owned();
     let media_extension = backend.media_extension().to_owned();
     let layout = backend.visualization_layout().cloned();
-    let snapshot = layout
-        .as_ref()
-        .and_then(|layout| layout.new_snapshot().ok());
+    let snapshot = if allocate_snapshot {
+        layout
+            .as_ref()
+            .and_then(|layout| match layout.new_snapshot() {
+                Ok(snapshot) => Some(snapshot),
+                Err(err) => {
+                    log::warn!("visualization snapshot allocation failed: {err}");
+                    None
+                }
+            })
+    } else {
+        None
+    };
 
     observer.on_mounted(MountedTrack {
         req_id,
@@ -865,5 +916,48 @@ mod tests {
 
         // Dropping while blocked in recv() must exit and join promptly.
         drop(runtime);
+    }
+
+    #[test]
+    fn visualization_config_supports_extended_pattern_rows() {
+        assert_eq!(visualization_config().pattern_row_budget, 1_024);
+    }
+
+    #[test]
+    fn record_capture_result_warns_once_with_source_chain_and_resets() {
+        let dim_err = || {
+            Err(BackendError::Visualization(
+                retrovert_host::visualization::VisualizationError::DimensionLimit {
+                    dimension: "pattern row count",
+                    actual: 128,
+                    limit: 64,
+                },
+            ))
+        };
+        let mut failed = false;
+        let mut warnings = Vec::new();
+
+        assert!(!record_capture_result(dim_err(), &mut failed, |m| {
+            warnings.push(m);
+        }));
+        assert!(!record_capture_result(dim_err(), &mut failed, |m| {
+            warnings.push(m);
+        }));
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("pattern row count") && warnings[0].contains("128"),
+            "expected underlying VisualizationError in warning: {}",
+            warnings[0]
+        );
+
+        assert!(record_capture_result(Ok(()), &mut failed, |m| {
+            warnings.push(m);
+        }));
+        assert!(!failed);
+
+        assert!(!record_capture_result(dim_err(), &mut failed, |m| {
+            warnings.push(m);
+        }));
+        assert_eq!(warnings.len(), 2);
     }
 }

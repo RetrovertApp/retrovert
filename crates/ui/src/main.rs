@@ -150,6 +150,11 @@ fn run_headless(
 }
 
 fn main() {
+    // flowi's log bridge forwards TRACE globally; clamp noisy HTTP/TLS crates.
+    // flowi matches target prefixes, so "ureq" covers "ureq_proto" as well.
+    flowi::set_target_level("rustls", log::LevelFilter::Warn);
+    flowi::set_target_level("ureq", log::LevelFilter::Warn);
+
     let cli = match parse_args() {
         Ok(c) => c,
         Err(err) => {

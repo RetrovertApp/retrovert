@@ -19,10 +19,11 @@ use crate::model::{CoverArtKey, TrackMeta};
 
 pub use retrovert_runtime::default_catalog_root;
 
-const CAPTURE_INTERVAL: Duration = Duration::from_micros(16_667);
+const CAPTURE_INTERVAL: Duration = Duration::from_micros(6_944);
 const CATALOG_CHECK_INTERVAL: Duration = Duration::from_hours(1);
 const SCOPE_CAPACITY: usize = 256;
-const VU_FALL_PER_FRAME: f32 = 0.06;
+const VU_FALL_PER_SECOND: f32 = 3.6;
+const VU_FALL_PER_FRAME: f32 = VU_FALL_PER_SECOND * CAPTURE_INTERVAL.as_secs_f32();
 const INITIAL_VOLUME: f32 = 0.78;
 
 /// Plugin discovery mode for [`AudioSession`].
@@ -103,7 +104,7 @@ pub struct SharedAudioFrame {
     /// Current tracker pattern index.
     pub pattern: u8,
     /// Current tracker row index.
-    pub row: u8,
+    pub row: u32,
     /// Per-channel oscilloscope traces.
     pub traces: Vec<ScopeTrace>,
     /// Per-channel display labels.
@@ -395,7 +396,7 @@ impl RuntimeObserver for UiObserver {
             if let Some(tp) = snap.position {
                 s.order = u8::try_from(tp.order).unwrap_or(u8::MAX);
                 s.pattern = u8::try_from(tp.pattern).unwrap_or(u8::MAX);
-                s.row = u8::try_from(tp.row).unwrap_or(u8::MAX);
+                s.row = tp.row;
             }
             let ch_count = viz.layout.scope_channels.len();
             for ch in 0..ch_count {

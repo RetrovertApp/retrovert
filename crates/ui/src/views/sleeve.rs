@@ -1,17 +1,17 @@
 use flowi::{
-    element_state, fit, fixed, grow, BorderWidthConfig, Color, CornerRadius, Image, Item,
-    ItemFlags, LayoutAlignmentX, LayoutAlignmentY, LayoutBorder, LayoutChildAlignment,
-    LayoutConfig, LayoutDirection, LayoutPadding, LayoutSizing, Painter, PainterImage, PolyPoint,
-    PolylineFlags, PolylineStyle, Scroll, ScrollAreaConfig, Stroke, UiInput,
+    BorderWidthConfig, Color, CornerRadius, Image, Item, ItemFlags, LayoutAlignmentX,
+    LayoutAlignmentY, LayoutBorder, LayoutChildAlignment, LayoutConfig, LayoutDirection,
+    LayoutPadding, LayoutSizing, Painter, PainterImage, PolyPoint, PolylineFlags, PolylineStyle,
+    Scroll, ScrollAreaConfig, Stroke, UiInput, element_state, fit, fixed, grow,
 };
 
 use crate::assets::CoverAssets;
 use crate::font::UiFonts;
-use crate::model::{format_time, TrackMeta, UiCommand, UiSnapshot, VoiceState};
+use crate::model::{TrackMeta, UiCommand, UiSnapshot, VoiceState, format_time};
 use crate::theme::Palette;
 use crate::views::{
-    clickable_pill, container, container_auto, hdivider, spacer_grow, text_tracked, text_ui,
-    vspacer_grow, PillStyle,
+    PillStyle, clickable_pill, container, container_auto, hdivider, spacer_grow, text_tracked,
+    text_ui, vspacer_grow,
 };
 
 pub fn draw_sleeve_workspace(
