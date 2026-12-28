@@ -95,9 +95,10 @@ impl Updater {
                 on_worker_start: config.workers.on_worker_start,
             },
         ));
+        let install = InstallRoot::new(config.install_root.join(GENERATIONS));
         let applier = Applier::new(
             Arc::clone(&queue),
-            InstallRoot::new(config.install_root.join(GENERATIONS)),
+            install.clone(),
             &config.channel.artifact_base_url,
         );
         let checker = Checker::new(
@@ -105,7 +106,8 @@ impl Updater {
             config.target,
             Cache::new(&config.cache_dir),
             CheckLog::new(&config.trust_state_dir),
-        );
+        )
+        .with_install_root(install);
 
         let status = Status {
             last_check: checker.log().last().ok().flatten(),
@@ -167,8 +169,8 @@ impl Updater {
     ///
     /// Unlike [`Updater::apply`] this publishes no generation, runs beside a
     /// check or an apply, and leaves the cache entry for the caller to
-    /// [`Updater::evict_cached`] once it has taken the bytes. The cache holds
-    /// one file per digest, so fetches of one artifact must not overlap.
+    /// [`Updater::evict_cached`] once it has taken the bytes. Concurrent
+    /// transfers sharing a digest are serialized by the queue.
     pub fn fetch(
         &self,
         artifact: &Artifact,
@@ -226,6 +228,13 @@ impl Updater {
         self.inner.completions.next_completed()
     }
 
+    /// The ids of generations this updater has published and not yet offered
+    /// through [`Updater::next_completed`].
+    #[must_use]
+    pub fn pending_completed_ids(&self) -> Vec<String> {
+        self.inner.completions.pending_ids()
+    }
+
     /// Every generation the install root holds, in no particular order.
     pub fn generations(&self) -> Result<Vec<Generation>> {
         Ok(self.inner.applier.install_root().generations()?)
@@ -235,9 +244,15 @@ impl Updater {
     /// removed.
     ///
     /// Which generations are live is the consumer's: this crate publishes them
-    /// and never decides when one stops being used.
+    /// and never decides when one stops being used. Generations currently
+    /// being published or waiting in [`Updater::next_completed`] are always
+    /// kept so retention cannot delete an unreported completion.
     pub fn retain(&self, live: &[String]) -> Result<Vec<String>> {
-        Ok(self.inner.applier.install_root().retain(live)?)
+        Ok(self
+            .inner
+            .applier
+            .install_root()
+            .retain_where(live, |id| self.inner.completions.is_pending(id))?)
     }
 
     /// The directory generations are published into.
@@ -490,31 +505,35 @@ impl Inner {
     /// How much of the plan in flight is already on disk, as a fraction of
     /// what it weighs.
     ///
-    /// Read from the cache rather than from the queue: every artifact an apply
-    /// acquires lands there under its own digest, so the bytes present answer
-    /// the question without the apply having to report on itself.
+    /// Accounts for verified artifacts already placed into the target
+    /// generation (including locally reused artifacts copied from an installed
+    /// generation) and complete or partial entries in the download cache.
     fn progress(&self, status: &Status) -> f32 {
         let Some(plan) = status.applying.as_ref() else {
             return 0.0;
         };
+        let generation_dir = self.applier.install_root().dir_of(&plan.generation_id);
         let mut acquired = 0u64;
         for artifact in &plan.artifacts {
-            acquired =
-                acquired.saturating_add(self.acquired_bytes(&artifact.sha256, artifact.size));
+            acquired = acquired.saturating_add(self.acquired_bytes(&generation_dir, artifact));
         }
         policy::progress(as_i64(acquired), as_i64(plan.total_bytes))
     }
 
-    fn acquired_bytes(&self, sha256: &str, size: u64) -> u64 {
-        let Ok(digest) = ArtifactDigest::from_hex(sha256) else {
+    fn acquired_bytes(&self, generation_dir: &Path, artifact: &Artifact) -> u64 {
+        if std::fs::metadata(generation_dir.join(&artifact.path))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == artifact.size)
+        {
+            return artifact.size;
+        }
+        let Ok(digest) = ArtifactDigest::from_hex(&artifact.sha256) else {
             return 0;
         };
-        if self.cache.is_complete(&digest) {
-            return size;
-        }
         // A partial entry can hold more than the manifest named — the transfer
-        // is refused for it later — so it never counts for more than the whole.
-        std::fs::metadata(self.cache.path_for(&digest)).map_or(0, |entry| entry.len().min(size))
+        // is refused for it later — so clamp to `artifact.size`. A complete
+        // cache entry has length `artifact.size` and hits the same check.
+        std::fs::metadata(self.cache.path_for(&digest))
+            .map_or(0, |entry| entry.len().min(artifact.size))
     }
 
     fn status(&self) -> MutexGuard<'_, Status> {

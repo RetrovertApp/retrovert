@@ -1,7 +1,11 @@
 //! What a check decided would have to be fetched, and what it would cost.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use retrovert_tuf::manifest::{Artifact, Manifest};
 
+use crate::apply::InstallRoot;
 use crate::transport::{ArtifactDigest, Cache};
 
 /// The artifacts of one generation that apply to this consumer, with the byte
@@ -39,6 +43,7 @@ impl Plan {
         manifest: &Manifest,
         target: Option<&str>,
         cache: &Cache,
+        install: Option<&InstallRoot>,
     ) -> Self {
         let artifacts: Vec<Artifact> = manifest
             .artifacts
@@ -47,11 +52,23 @@ impl Plan {
             .cloned()
             .collect();
 
+        let mut reusable: Option<HashMap<(ArtifactDigest, u64), PathBuf>> = None;
         let mut total_bytes = 0u64;
         let mut cached_bytes = 0u64;
         for artifact in &artifacts {
             total_bytes = total_bytes.saturating_add(artifact.size);
-            if is_cached(cache, artifact) {
+            let Ok(digest) = ArtifactDigest::from_hex(&artifact.sha256) else {
+                continue;
+            };
+            let hit = is_cached(cache, &digest, artifact.size) || {
+                let map = reusable.get_or_insert_with(|| {
+                    install
+                        .map(InstallRoot::reusable_artifacts)
+                        .unwrap_or_default()
+                });
+                map.contains_key(&(digest, artifact.size))
+            };
+            if hit {
                 cached_bytes = cached_bytes.saturating_add(artifact.size);
             }
         }
@@ -79,10 +96,9 @@ pub(super) fn applies_to(artifact: &Artifact, target: Option<&str>) -> bool {
     }
 }
 
-fn is_cached(cache: &Cache, artifact: &Artifact) -> bool {
-    // A parsed manifest carries 64 hex characters, so a digest that fails here
-    // is one nothing could have been cached under either way.
-    ArtifactDigest::from_hex(&artifact.sha256).is_ok_and(|digest| cache.is_complete(&digest))
+fn is_cached(cache: &Cache, digest: &ArtifactDigest, size: u64) -> bool {
+    cache.is_complete(digest)
+        && std::fs::metadata(cache.path_for(digest)).is_ok_and(|meta| meta.len() == size)
 }
 
 #[cfg(test)]
@@ -112,7 +128,13 @@ mod tests {
     }
 
     fn plan(manifest: &Manifest, target: Option<&str>) -> Plan {
-        Plan::select("gen".to_string(), manifest, target, &Cache::new("/nowhere"))
+        Plan::select(
+            "gen".to_string(),
+            manifest,
+            target,
+            &Cache::new("/nowhere"),
+            None,
+        )
     }
 
     #[test]
@@ -173,7 +195,13 @@ mod tests {
     fn nothing_is_cached_when_the_cache_holds_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let manifest = manifest(vec![artifact("spu", None, 10)]);
-        let selected = Plan::select("gen".to_string(), &manifest, None, &Cache::new(dir.path()));
+        let selected = Plan::select(
+            "gen".to_string(),
+            &manifest,
+            None,
+            &Cache::new(dir.path()),
+            None,
+        );
 
         assert_eq!(selected.total_bytes, 10);
         assert_eq!(selected.cached_bytes, 0);

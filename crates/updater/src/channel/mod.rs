@@ -125,7 +125,7 @@ impl Channel {
         floor.admit_time(at)?;
 
         let mut updater = Updater::new(Shared(Arc::clone(&self.source)), &self.root)?
-            .with_store(self.trust.metadata());
+            .with_store(self.trust.metadata()?);
         pollster::block_on(updater.refresh(at))?;
 
         // Recorded as soon as the chain verifies, before the target is

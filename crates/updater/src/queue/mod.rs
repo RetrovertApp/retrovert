@@ -154,6 +154,10 @@ impl Slot {
         lock(&self.request).clone()
     }
 
+    fn digest(&self) -> Option<ArtifactDigest> {
+        lock(&self.request).as_ref().map(|req| req.digest)
+    }
+
     fn store_progress(&self, snapshot: &Snapshot) {
         self.bytes_downloaded
             .store(as_i64(snapshot.downloaded), Ordering::Release);
@@ -188,10 +192,12 @@ struct WorkerState {
     handles: Vec<JoinHandle<()>>,
 }
 
-/// The slot one worker holds, and the transfer running in it.
+/// The slot one worker holds, the digest it is operating on, and the transfer
+/// running in it.
 #[derive(Default)]
 struct Active {
     slot: Option<usize>,
+    digest: Option<ArtifactDigest>,
     download: Option<Arc<Download>>,
 }
 
@@ -224,6 +230,10 @@ impl WorkerState {
 
     fn has_idle_worker(&self) -> bool {
         self.active.iter().any(|a| a.slot.is_none())
+    }
+
+    fn is_digest_active(&self, digest: &ArtifactDigest) -> bool {
+        self.active.iter().any(|a| a.digest == Some(*digest))
     }
 }
 
@@ -258,6 +268,23 @@ fn now_ms() -> i64 {
 
 // Workers.
 
+/// Pick the next pending slot whose digest is not already owned by an active
+/// worker, serializing concurrent transfers that share one cache file.
+fn next_eligible_pending(shared: &Shared, state: &WorkerState) -> Option<usize> {
+    let mut snapshot = shared.snapshot_all();
+    for (index, entry) in snapshot.iter_mut().enumerate() {
+        if entry.in_use
+            && entry.state == State::Pending
+            && shared.slots[index]
+                .digest()
+                .is_some_and(|digest| state.is_digest_active(&digest))
+        {
+            entry.in_use = false;
+        }
+    }
+    next_pending(&snapshot)
+}
+
 /// Arm drain workers up to the configured count, if there is pending work.
 ///
 /// Called with `state` being the held queue lock, so this cannot race a
@@ -266,7 +293,7 @@ fn arm_workers(shared: &Arc<Shared>, state: &mut WorkerState) {
     if state.armed.iter().all(|&armed| armed) || !shared.running.load(Ordering::Acquire) {
         return;
     }
-    if next_pending(&shared.snapshot_all()).is_none() {
+    if next_eligible_pending(shared, state).is_none() {
         return;
     }
     reap(state);
@@ -360,7 +387,7 @@ fn run_drain(shared: &Arc<Shared>, worker: usize) {
             // to resume on its account, before this worker retires on top of
             // the preempted entry — and nothing sweeps again.
             resume_preempted(shared);
-            let Some(index) = next_pending(&shared.snapshot_all()) else {
+            let Some(index) = next_eligible_pending(shared, &state) else {
                 // Retire under the lock: a `queue` racing this either lands
                 // before it, and the scan sees the work, or after it, and arms
                 // a fresh worker.
@@ -375,6 +402,7 @@ fn run_drain(shared: &Arc<Shared>, worker: usize) {
             // off it, since only a Pending slot is eligible.
             shared.slots[index].set_state(State::Downloading);
             state.active[worker].slot = Some(index);
+            state.active[worker].digest = shared.slots[index].digest();
             // What the sweep released can be more than this worker can carry.
             arm_workers(shared, &mut state);
             index
@@ -389,9 +417,10 @@ fn run_drain(shared: &Arc<Shared>, worker: usize) {
                 worker,
                 index,
                 None,
-                None,
-                State::Failed,
-                Some(Failure::Panicked),
+                Settlement::Failed {
+                    failure: Some(Failure::Panicked),
+                    evict: None,
+                },
             );
         }
     }
@@ -401,33 +430,31 @@ fn run_drain(shared: &Arc<Shared>, worker: usize) {
 fn process(shared: &Arc<Shared>, worker: usize, index: usize) {
     let slot = &shared.slots[index];
     let Some(request) = slot.request() else {
-        finish(shared, worker, index, None, None, State::Failed, None);
+        finish(
+            shared,
+            worker,
+            index,
+            None,
+            Settlement::Failed {
+                failure: None,
+                evict: None,
+            },
+        );
         return;
     };
 
     // A cancel that landed in the window between the slot being claimed and the
     // transfer starting, so no request goes out for work already called off.
     if slot.cancel_requested.load(Ordering::Acquire) {
-        finish(shared, worker, index, None, None, State::Cancelled, None);
+        finish(shared, worker, index, None, Settlement::Cancelled);
         return;
     }
 
     // A complete cache entry passed these same checks when it landed, so
-    // serving it needs neither the network nor a re-hash.
+    // serving it needs neither the network nor a re-hash — provided the file
+    // on disk still matches the requested length.
     let cache_path = shared.transport.cache().path_for(&request.digest);
-    if shared.transport.cache().is_complete(&request.digest) {
-        let cached = std::fs::metadata(&cache_path).map_or(0, |meta| as_i64(meta.len()));
-        slot.bytes_downloaded.store(cached, Ordering::Release);
-        slot.bytes_total.store(cached, Ordering::Release);
-        finish(
-            shared,
-            worker,
-            index,
-            Some(&request.digest),
-            None,
-            State::Complete,
-            None,
-        );
+    if try_serve_cached(shared, worker, index, &request, &cache_path) {
         return;
     }
 
@@ -443,9 +470,10 @@ fn process(shared: &Arc<Shared>, worker: usize, index: usize) {
                     worker,
                     index,
                     None,
-                    None,
-                    State::Failed,
-                    Some(Failure::Start(error.to_string())),
+                    Settlement::Failed {
+                        failure: Some(Failure::Start(error.to_string())),
+                        evict: None,
+                    },
                 );
                 return;
             }
@@ -453,15 +481,7 @@ fn process(shared: &Arc<Shared>, worker: usize, index: usize) {
 
     // A cancel that arrived while the transport was being set up.
     if slot.cancel_requested.load(Ordering::Acquire) {
-        finish(
-            shared,
-            worker,
-            index,
-            None,
-            Some(download),
-            State::Cancelled,
-            None,
-        );
+        finish(shared, worker, index, Some(download), Settlement::Cancelled);
         return;
     }
 
@@ -478,16 +498,66 @@ fn process(shared: &Arc<Shared>, worker: usize, index: usize) {
         download.request_pause();
     }
 
-    transfer(shared, worker, index, &request, &download, &cache_path);
+    transfer(shared, worker, index, &request, download, &cache_path);
+}
+
+/// Serve `request` from a complete cache entry if present, failing and evicting
+/// if the cached file's length disagrees with `request.expected_size`.
+fn try_serve_cached(
+    shared: &Arc<Shared>,
+    worker: usize,
+    index: usize,
+    request: &SlotRequest,
+    cache_path: &Path,
+) -> bool {
+    if !shared.transport.cache().is_complete(&request.digest) {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(cache_path) else {
+        shared.transport.cache().evict(&request.digest);
+        return false;
+    };
+    let actual = meta.len();
+    if let Some(expected) = request.expected_size {
+        if actual != expected {
+            finish(
+                shared,
+                worker,
+                index,
+                None,
+                Settlement::Failed {
+                    failure: Some(Failure::Size { expected, actual }),
+                    evict: Some(&request.digest),
+                },
+            );
+            return true;
+        }
+    }
+    let cached = as_i64(actual);
+    let slot = &shared.slots[index];
+    slot.bytes_downloaded.store(cached, Ordering::Release);
+    slot.bytes_total.store(cached, Ordering::Release);
+    finish(
+        shared,
+        worker,
+        index,
+        None,
+        Settlement::Complete(&request.digest),
+    );
+    true
 }
 
 /// Stream a started transfer to a terminal state and settle its slot.
+///
+/// Takes ownership of `download` so `finish` holds the last reference and can
+/// drop it (closing files and running `Download::drop`) before evicting or
+/// releasing the per-digest claim.
 fn transfer(
     shared: &Arc<Shared>,
     worker: usize,
     index: usize,
     request: &SlotRequest,
-    download: &Arc<Download>,
+    download: Arc<Download>,
     cache_path: &Path,
 ) {
     let slot = &shared.slots[index];
@@ -495,18 +565,18 @@ fn transfer(
     let resumed_from = download.progress().downloaded;
     if resumed_from > 0 && !hash_prefix(cache_path, resumed_from, &mut digest) {
         // The partial file cannot be read back, so nothing can be proven about
-        // what a resumed transfer would splice onto. Drop it and start over —
-        // after `finish` has released the transfer's own handle on it.
+        // what a resumed transfer would splice onto. Drop the transfer handle
+        // and evict while this worker still holds the digest claim.
         finish(
             shared,
             worker,
             index,
-            None,
-            Some(Arc::clone(download)),
-            State::Failed,
-            Some(Failure::Unreadable),
+            Some(download),
+            Settlement::Failed {
+                failure: Some(Failure::Unreadable),
+                evict: Some(&request.digest),
+            },
         );
-        shared.transport.cache().evict(&request.digest);
         return;
     }
 
@@ -538,13 +608,13 @@ fn transfer(
     }
 
     let snapshot = download.progress();
-    let mut failure = None;
-    let state = if let Some(refused) = oversize {
+    let settlement = if let Some(refused) = oversize {
         // The cancel above discards the partial file; eviction also clears any
         // sidecar an earlier pause left, so nothing resumes onto refused bytes.
-        shared.transport.cache().evict(&request.digest);
-        failure = Some(refused);
-        State::Failed
+        Settlement::Failed {
+            failure: Some(refused),
+            evict: Some(&request.digest),
+        }
     } else {
         match snapshot.status {
             Status::Complete => {
@@ -555,81 +625,105 @@ fn transfer(
                     digest,
                     snapshot.downloaded,
                 ) {
-                    Ok(()) => State::Complete,
+                    Ok(()) => Settlement::Complete(&request.digest),
                     Err(refused) => {
                         // The cache entry holds bytes that failed validation. Drop
                         // it, or the next attempt takes a cache hit and re-serves
                         // the same poisoned bytes forever.
-                        shared.transport.cache().evict(&request.digest);
-                        failure = Some(refused);
-                        State::Failed
+                        Settlement::Failed {
+                            failure: Some(refused),
+                            evict: Some(&request.digest),
+                        }
                     }
                 }
             }
-            Status::Cancelled => State::Cancelled,
-            Status::Paused => State::Paused,
-            Status::Pending | Status::Downloading | Status::Failed => {
-                failure = snapshot.failure.map(Failure::Transfer);
-                State::Failed
-            }
+            Status::Cancelled => Settlement::Cancelled,
+            Status::Paused => Settlement::Paused,
+            Status::Pending | Status::Downloading | Status::Failed => Settlement::Failed {
+                failure: snapshot.failure.map(Failure::Transfer),
+                evict: None,
+            },
         }
     };
 
-    finish(
-        shared,
-        worker,
-        index,
-        Some(&request.digest),
-        Some(Arc::clone(download)),
-        state,
-        failure,
-    );
+    finish(shared, worker, index, Some(download), settlement);
 }
 
-/// Settle a slot: release the worker's claim, publish the cached path or the
-/// failure, and publish the terminal state.
+/// Terminal outcome a worker settles a slot with.
+enum Settlement<'a> {
+    Complete(&'a ArtifactDigest),
+    Paused,
+    Cancelled,
+    Failed {
+        failure: Option<Failure>,
+        evict: Option<&'a ArtifactDigest>,
+    },
+}
+
+/// Settle a slot: close the transfer handle, evict if requested, release the
+/// worker's slot and digest claim, and publish the terminal state.
 ///
-/// All under the queue lock, so a cancel either lands before this and leaves
-/// `cancel_requested` for the settle to honour, or lands after and finds the
-/// slot inactive and refuses. `Preempted` survives a `Paused` settle, so the
-/// resume sweep still picks the slot up.
+/// The transfer handle (`active[worker].download` and `download`) is always
+/// dropped while this worker still owns `active[worker].digest` — before any
+/// cache eviction and before releasing the digest claim. That guarantees
+/// `Download::drop` (which closes file handles and discards zero-byte failures)
+/// finishes before any waiting slot for the same digest can open or create the
+/// cache file.
+///
+/// All state updates happen under the queue lock, so a cancel either lands
+/// before this and leaves `cancel_requested` for the settle to honour, or lands
+/// after and finds the slot inactive and refuses. `Preempted` survives a
+/// `Paused` settle, so the resume sweep still picks the slot up.
 fn finish(
     shared: &Arc<Shared>,
     worker: usize,
     index: usize,
-    digest: Option<&ArtifactDigest>,
     download: Option<Arc<Download>>,
-    state: State,
-    failure: Option<Failure>,
+    settlement: Settlement<'_>,
 ) {
-    let slot = &shared.slots[index];
-    let released = {
-        let mut guard = shared.queue_lock();
-        let released = std::mem::take(&mut guard.active[worker]);
-        // Spent with the attempt, so a resumed entry starts unpaused. A cancel
-        // outlives it — that ends the entry outright.
-        slot.pause_requested.store(false, Ordering::Release);
-
-        let settled = if slot.cancel_requested.load(Ordering::Acquire) {
-            State::Cancelled
-        } else {
-            state
-        };
-        // Before the state, so a caller that sees a terminal state can read
-        // the result behind it.
-        if let (State::Complete, Some(digest)) = (settled, digest) {
-            *lock(&slot.path) = Some(shared.transport.cache().path_for(digest));
-        } else if let Some(failure) = failure {
-            publish_failure(slot, failure);
-        }
-        if slot.state() != State::Preempted || settled != State::Paused {
-            slot.set_state(settled);
-        }
-        released
-    };
-    // After the lock: dropping the last handle on a transfer closes files.
-    drop(released);
+    // Detach and drop the transfer handle outside the lock while still holding
+    // `active[worker].slot` and `active[worker].digest`.
+    let active_download = shared.queue_lock().active[worker].download.take();
+    drop(active_download);
     drop(download);
+
+    if let Settlement::Failed {
+        evict: Some(digest),
+        ..
+    } = &settlement
+    {
+        shared.transport.cache().evict(digest);
+    }
+
+    let (state, completed_digest, failure) = match settlement {
+        Settlement::Complete(digest) => (State::Complete, Some(digest), None),
+        Settlement::Paused => (State::Paused, None, None),
+        Settlement::Cancelled => (State::Cancelled, None, None),
+        Settlement::Failed { failure, .. } => (State::Failed, None, failure),
+    };
+
+    let slot = &shared.slots[index];
+    let mut guard = shared.queue_lock();
+    guard.active[worker] = Active::default();
+    // Spent with the attempt, so a resumed entry starts unpaused. A cancel
+    // outlives it — that ends the entry outright.
+    slot.pause_requested.store(false, Ordering::Release);
+
+    let settled = if slot.cancel_requested.load(Ordering::Acquire) {
+        State::Cancelled
+    } else {
+        state
+    };
+    // Before the state, so a caller that sees a terminal state can read
+    // the result behind it.
+    if let (State::Complete, Some(digest)) = (settled, completed_digest) {
+        *lock(&slot.path) = Some(shared.transport.cache().path_for(digest));
+    } else if let Some(failure) = failure {
+        publish_failure(slot, failure);
+    }
+    if slot.state() != State::Preempted || settled != State::Paused {
+        slot.set_state(settled);
+    }
 }
 
 /// Ask the transfer in `index` to stop at its next poll, keeping its partial
@@ -972,7 +1066,7 @@ mod tests {
             .store(true, Ordering::Release);
 
         let digest = request(0).digest;
-        finish(shared, 0, id.0, Some(&digest), None, State::Complete, None);
+        finish(shared, 0, id.0, None, Settlement::Complete(&digest));
 
         assert_eq!(queue.state(id), State::Cancelled);
         assert_eq!(queue.path(id), None);

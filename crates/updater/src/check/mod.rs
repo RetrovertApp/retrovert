@@ -19,6 +19,7 @@ pub use error::{Error, Result};
 pub use plan::Plan;
 pub use record::{CheckLog, Conclusion, Record};
 
+use crate::apply::InstallRoot;
 use crate::channel::{Attempt, Channel};
 use crate::transport::Cache;
 
@@ -44,9 +45,10 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Skipped {
-    /// The network could not be asked what time it is — offline, or a host
-    /// that served no `Date`. Verifying against the local clock is not an
-    /// option, so nothing ran and the caller keeps the generation it has.
+    /// No usable network time was available — offline, no `Date` header, or
+    /// host/local clock skew exceeded the safety bound. Verifying against the
+    /// local clock is not an option, so nothing ran and the caller keeps the
+    /// generation it has.
     NoNetworkTime,
 }
 
@@ -55,6 +57,7 @@ pub struct Checker {
     channel: Channel,
     target: Option<String>,
     cache: Cache,
+    install: Option<InstallRoot>,
     log: CheckLog,
 }
 
@@ -79,8 +82,17 @@ impl Checker {
             channel,
             target,
             cache,
+            install: None,
             log,
         }
+    }
+
+    /// Also price artifacts already present in published generations under
+    /// `install` as cached bytes.
+    #[must_use]
+    pub fn with_install_root(mut self, install: InstallRoot) -> Self {
+        self.install = Some(install);
+        self
     }
 
     /// The record every check appends to.
@@ -122,6 +134,7 @@ impl Checker {
             &authenticated.manifest,
             self.target.as_deref(),
             &self.cache,
+            self.install.as_ref(),
         )))
     }
 }

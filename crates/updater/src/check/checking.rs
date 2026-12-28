@@ -375,3 +375,50 @@ fn an_artifact_already_in_the_cache_is_priced_as_cached() {
     );
     assert_eq!(plan.bytes_to_fetch(), 30);
 }
+
+#[test]
+fn an_artifact_in_an_installed_generation_is_priced_as_cached() {
+    use crate::apply::{Applier, InstallRoot};
+
+    let body: Vec<u8> = (0..4096u32).map(|i| i.to_le_bytes()[0]).collect();
+    let sha256 = hex::encode(Sha256::digest(&body));
+    let size = u64::try_from(body.len()).unwrap();
+
+    let mut fixture = Fixture::new();
+    let gen1_id = fixture.publish(1, &[artifact("spu", Some(LINUX), &sha256, size, REVISION)]);
+    let gen1_plan = plan_of(fixture.checker(Some(LINUX)).check(None).unwrap());
+    assert_eq!(gen1_plan.generation_id, gen1_id);
+
+    let install_dir = TempDir::new().unwrap();
+    let install = InstallRoot::new(install_dir.path());
+    let server = FixtureServer::start(HashMap::from([(
+        format!("/{}", gen1_plan.artifacts[0].path),
+        Body::instant(body, "\"spu\""),
+    )]));
+    let queue = Arc::new(TransferQueue::new(Transport::new(fixture.cache.path())));
+    let applier = Applier::new(queue, install.clone(), &server.url(""));
+    applier.apply(&gen1_plan, Priority::User).unwrap();
+
+    // Evict the download cache so only the installed generation holds `spu`.
+    fixture
+        .cache()
+        .evict(&ArtifactDigest::from_hex(&sha256).unwrap());
+
+    // Publish generation 2 carrying `spu` (unchanged) + `db` (new).
+    fixture.publish(
+        2,
+        &[
+            artifact("spu", Some(LINUX), &sha256, size, REVISION),
+            artifact("db", None, &"cd".repeat(32), 30, REVISION),
+        ],
+    );
+
+    let mut checker = fixture.checker(Some(LINUX)).with_install_root(install);
+    let plan = plan_of(checker.check(Some(&gen1_id)).unwrap());
+    assert_eq!(plan.total_bytes, size + 30);
+    assert_eq!(
+        plan.cached_bytes, size,
+        "locally reusable installed artifact must count in cached_bytes"
+    );
+    assert_eq!(plan.bytes_to_fetch(), 30);
+}

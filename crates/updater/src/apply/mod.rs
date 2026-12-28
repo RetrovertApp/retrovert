@@ -131,9 +131,13 @@ impl Applier {
         // plain data a consumer could have stored or rebuilt, so what reaches
         // the filesystem is re-proven here rather than trusted.
         refuse_unsafe_names(plan)?;
+        // Hold the publish claim across resolution/publication and completion
+        // recording so a concurrent `retain` cannot collect the generation in
+        // the gap before it enters `Completions::pending`.
+        let _claim = self.install.claim(&plan.generation_id);
         let generation = match self.install.resolve(&plan.generation_id) {
             Some(installed) => installed,
-            None => self.publish(plan, priority, cancel)?,
+            None => self.publish_claimed(plan, priority, cancel)?,
         };
         self.completions.record(&generation);
         Ok(generation)
@@ -183,9 +187,16 @@ impl Applier {
             }
         };
 
-        let verified = cached
-            .ok_or(Failure::Unreadable)
-            .and_then(|path| verify_on_disk(&path, &digest).map(|()| path));
+        let verified = cached.ok_or(Failure::Unreadable).and_then(|path| {
+            let actual = fs::metadata(&path).map_err(|_| Failure::Unreadable)?.len();
+            if actual != artifact.size {
+                return Err(Failure::Size {
+                    expected: artifact.size,
+                    actual,
+                });
+            }
+            verify_on_disk(&path, &digest).map(|()| path)
+        });
         verified.map_err(|source| {
             self.queue.transport().cache().evict(&digest);
             Error::Artifact {
@@ -195,8 +206,12 @@ impl Applier {
         })
     }
 
-    fn publish(&self, plan: &Plan, priority: Priority, cancel: &AtomicBool) -> Result<Generation> {
-        let _claim = self.install.claim(&plan.generation_id);
+    fn publish_claimed(
+        &self,
+        plan: &Plan,
+        priority: Priority,
+        cancel: &AtomicBool,
+    ) -> Result<Generation> {
         let dir = self.install.dir_of(&plan.generation_id);
         refuse_collisions(&plan.artifacts)?;
         fs::create_dir_all(&dir).map_err(|e| Error::install(&dir, e))?;
@@ -208,9 +223,9 @@ impl Applier {
 
     /// Fetch every artifact and place it, returning them in manifest order.
     ///
-    /// Transfers run as concurrently as the queue allows: everything the queue
-    /// has room for is in flight at once, and an artifact is placed as soon as
-    /// it lands rather than after the slowest one has.
+    /// Artifacts absent from the download cache but present in an already-
+    /// installed generation are copied and verified locally first; everything
+    /// else runs concurrently through the queue as slots permit.
     fn acquire(
         &self,
         plan: &Plan,
@@ -219,26 +234,47 @@ impl Applier {
         cancel: &AtomicBool,
     ) -> Result<Vec<Installed>> {
         let mut placed: Vec<Option<Installed>> = vec![None; plan.artifacts.len()];
+        let mut reusable: Option<HashMap<(ArtifactDigest, u64), PathBuf>> = None;
+        let cache = self.queue.transport().cache();
+        let mut to_queue: Vec<usize> = Vec::with_capacity(plan.artifacts.len());
+
+        for (index, artifact) in plan.artifacts.iter().enumerate() {
+            check_cancelled(cancel, plan, index, &[])?;
+            let digest = digest_of(artifact)?;
+            if !cache.is_complete(&digest) {
+                let map = reusable.get_or_insert_with(|| self.install.reusable_artifacts());
+                if let Some(source) = map.get(&(digest, artifact.size)) {
+                    if let Ok(installed) = place_verified(dir, artifact, &digest, source) {
+                        placed[index] = Some(installed);
+                        continue;
+                    }
+                }
+            }
+            to_queue.push(index);
+        }
+
         let mut queued = Acquisition::new(&self.queue);
         let mut next = 0;
 
-        while next < plan.artifacts.len() || !queued.active.is_empty() {
+        while next < to_queue.len() || !queued.active.is_empty() {
             let mut progressed = false;
 
-            while next < plan.artifacts.len() {
-                check_cancelled(cancel, plan, next, &queued.active)?;
-                let artifact = &plan.artifacts[next];
+            while next < to_queue.len() {
+                let index = to_queue[next];
+                check_cancelled(cancel, plan, index, &queued.active)?;
+                let artifact = &plan.artifacts[index];
                 let request = self.request_for(artifact, plan.release_version, priority)?;
                 let Some(id) = self.queue.queue(request) else {
                     // Every slot is in use; the sweep below frees some.
                     break;
                 };
-                queued.active.push((id, next));
+                queued.active.push((id, index));
                 next += 1;
                 progressed = true;
             }
 
-            check_cancelled(cancel, plan, next, &queued.active)?;
+            let next_plan_index = to_queue.get(next).copied().unwrap_or(plan.artifacts.len());
+            check_cancelled(cancel, plan, next_plan_index, &queued.active)?;
 
             // Swept in place: an entry leaves the tracked list only once its
             // slot is free, so nothing is in the acquisition's blind spot if a
@@ -318,50 +354,70 @@ impl Applier {
 
     /// Copy one acquired artifact into the generation, verified.
     ///
-    /// It lands under a temporary name, proves the digest the manifest named
-    /// while still under it, and is renamed into place only then — so the
-    /// generation directory never holds a file that has not been verified.
+    /// It lands under a temporary name, proves both the length and the digest
+    /// the manifest named while still under it, and is renamed into place only
+    /// then — so the generation directory never holds a file that has not been
+    /// verified.
     fn place(&self, dir: &Path, artifact: &Artifact, cached: Option<&Path>) -> Result<Installed> {
         let digest = digest_of(artifact)?;
-        let dest = dir.join(&artifact.path);
-        let parent = dest.parent().unwrap_or(dir);
-        fs::create_dir_all(parent).map_err(|e| Error::install(parent, e))?;
-
-        let quarantine = |error| {
+        let Some(source) = cached else {
+            self.queue.transport().cache().evict(&digest);
+            return Err(Error::Artifact {
+                name: artifact.name.clone(),
+                source: Failure::Unreadable,
+            });
+        };
+        let result = place_verified(dir, artifact, &digest, source);
+        if matches!(result, Err(Error::Artifact { .. })) {
             // The bytes that produced this copy cannot be trusted, and the
             // cache entry is what the next attempt would take a hit on.
             self.queue.transport().cache().evict(&digest);
-            error
-        };
-
-        let source = cached.ok_or_else(|| {
-            quarantine(Error::Artifact {
-                name: artifact.name.clone(),
-                source: Failure::Unreadable,
-            })
-        })?;
-
-        let landed = copy_durably(source, parent).map_err(|e| Error::install(&dest, e))?;
-        if let Err(refused) = verify_on_disk(landed.path(), &digest) {
-            return Err(quarantine(Error::Artifact {
-                name: artifact.name.clone(),
-                source: refused,
-            }));
         }
-        landed
-            .persist(&dest)
-            .map_err(|e| Error::install(&dest, e.error))?;
-
-        Ok(Installed {
-            name: artifact.name.clone(),
-            target: artifact.target.clone(),
-            version: artifact.version.clone(),
-            revision: artifact.revision.clone(),
-            sha256: digest.to_string(),
-            size: artifact.size,
-            path: artifact.path.clone(),
-        })
+        result
     }
+}
+
+/// Copy `source` into `dir`, verify exact byte count and SHA-256 while still
+/// under a temporary name, and atomically persist to `artifact.path`.
+fn place_verified(
+    dir: &Path,
+    artifact: &Artifact,
+    digest: &ArtifactDigest,
+    source: &Path,
+) -> Result<Installed> {
+    let dest = dir.join(&artifact.path);
+    let parent = dest.parent().unwrap_or(dir);
+    fs::create_dir_all(parent).map_err(|e| Error::install(parent, e))?;
+
+    let (landed, copied) = copy_durably(source, parent).map_err(|e| Error::install(&dest, e))?;
+    if copied != artifact.size {
+        return Err(Error::Artifact {
+            name: artifact.name.clone(),
+            source: Failure::Size {
+                expected: artifact.size,
+                actual: copied,
+            },
+        });
+    }
+    if let Err(refused) = verify_on_disk(landed.path(), digest) {
+        return Err(Error::Artifact {
+            name: artifact.name.clone(),
+            source: refused,
+        });
+    }
+    landed
+        .persist(&dest)
+        .map_err(|e| Error::install(&dest, e.error))?;
+
+    Ok(Installed {
+        name: artifact.name.clone(),
+        target: artifact.target.clone(),
+        version: artifact.version.clone(),
+        revision: artifact.revision.clone(),
+        sha256: digest.to_string(),
+        size: artifact.size,
+        path: artifact.path.clone(),
+    })
 }
 
 /// The transfers one apply still holds, released whichever way the apply ends.
@@ -422,6 +478,24 @@ impl Completions {
     #[must_use]
     pub fn next_completed(&self) -> Option<Generation> {
         self.lock().pending.pop_front()
+    }
+
+    /// The ids of generations recorded as complete and not yet drained through
+    /// [`Completions::next_completed`].
+    #[must_use]
+    pub fn pending_ids(&self) -> Vec<String> {
+        self.lock()
+            .pending
+            .iter()
+            .map(|generation| generation.id().to_string())
+            .collect()
+    }
+
+    pub(crate) fn is_pending(&self, id: &str) -> bool {
+        self.lock()
+            .pending
+            .iter()
+            .any(|generation| generation.id() == id)
     }
 
     fn record(&self, generation: &Generation) {
@@ -495,12 +569,16 @@ fn refuse_unsafe_path(artifact: &Artifact) -> Result<()> {
 /// Refuse a plan whose artifacts want the same place in the generation.
 ///
 /// A manifest keeps name-and-target pairs unique but says nothing about paths,
-/// and two artifacts that both apply to this consumer could name one. Placing
-/// them in sequence would publish whichever landed last under both names.
+/// and two artifacts that both apply to this consumer could name one. Paths are
+/// case-folded via `to_uppercase().to_lowercase()` so collisions on
+/// case-insensitive filesystems (including NTFS `$UpCase` aliases such as `σ`
+/// vs `ς`) are refused everywhere rather than silently overwriting an earlier
+/// artifact.
 fn refuse_collisions(artifacts: &[Artifact]) -> Result<()> {
-    let mut claimed: HashMap<&str, &str> = HashMap::new();
+    let mut claimed: HashMap<String, &str> = HashMap::new();
     for artifact in artifacts {
-        if let Some(first) = claimed.insert(&artifact.path, &artifact.name) {
+        let folded = artifact.path.to_uppercase().to_lowercase();
+        if let Some(first) = claimed.insert(folded, &artifact.name) {
             return Err(Error::Collision {
                 first: first.to_string(),
                 second: artifact.name.clone(),
@@ -511,18 +589,19 @@ fn refuse_collisions(artifacts: &[Artifact]) -> Result<()> {
     Ok(())
 }
 
-/// Copy `source` into a temporary file in `dir` and flush its bytes.
+/// Copy `source` into a temporary file in `dir`, flush its bytes, and return
+/// both the temp file and the exact byte count copied.
 ///
 /// The flush stops the record reaching the disk ahead of the contents it
 /// describes. The directory entries are not fsynced — the same bound
 /// `sigstore-tuf`'s atomic write works to, and what the rest of this crate's
 /// durable state already assumes.
-fn copy_durably(source: &Path, dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+fn copy_durably(source: &Path, dir: &Path) -> io::Result<(tempfile::NamedTempFile, u64)> {
     let mut from = File::open(source)?;
     let mut landing = tempfile::NamedTempFile::new_in(dir)?;
-    io::copy(&mut from, landing.as_file_mut())?;
+    let copied = io::copy(&mut from, landing.as_file_mut())?;
     landing.as_file().sync_all()?;
-    Ok(landing)
+    Ok((landing, copied))
 }
 
 #[cfg(test)]
@@ -616,6 +695,36 @@ mod tests {
     }
 
     #[test]
+    fn artifacts_colliding_only_in_case_are_refused() {
+        let flat = [
+            artifact("spu", "Plugin.tar.zst"),
+            artifact("uade", "plugin.tar.zst"),
+        ];
+        let err = refuse_collisions(&flat).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Collision { first, second, path }
+                    if first == "spu" && second == "uade" && path == "plugin.tar.zst"
+            ),
+            "{err}"
+        );
+
+        let nested = [artifact("a", "Data/db.bin"), artifact("b", "data/DB.bin")];
+        assert!(matches!(
+            refuse_collisions(&nested).unwrap_err(),
+            Error::Collision { .. }
+        ));
+
+        // Greek final vs non-final sigma both map to `Σ` under NTFS `$UpCase`.
+        let sigma = [artifact("a", "σ.tar.zst"), artifact("b", "ς.tar.zst")];
+        assert!(matches!(
+            refuse_collisions(&sigma).unwrap_err(),
+            Error::Collision { .. }
+        ));
+    }
+
+    #[test]
     fn a_digest_a_manifest_could_not_have_published_is_refused_by_name() {
         let mut bad = artifact("spu", "spu.tar.zst");
         bad.sha256 = "not a digest".to_string();
@@ -670,8 +779,9 @@ mod tests {
 
         let landing = dir.path().join("generation");
         fs::create_dir(&landing).unwrap();
-        let copied = copy_durably(&source, &landing).unwrap();
+        let (copied, len) = copy_durably(&source, &landing).unwrap();
 
+        assert_eq!(len, 3);
         assert_eq!(copied.path().parent(), Some(landing.as_path()));
         assert_eq!(fs::read(copied.path()).unwrap(), b"abc");
     }

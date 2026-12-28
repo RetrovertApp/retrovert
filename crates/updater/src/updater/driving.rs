@@ -389,6 +389,18 @@ fn generations_are_published_under_the_install_root_and_collected_on_request() {
             .unwrap(),
         Vec::<String>::new()
     );
+    // An unreported completion waiting in `next_completed()` is preserved by
+    // retention until the consumer drains it.
+    assert_eq!(
+        updater.pending_completed_ids(),
+        vec![fixture.generation_id.clone()]
+    );
+    assert_eq!(updater.retain(&[]).unwrap(), Vec::<String>::new());
+
+    let completed = updater.next_completed().expect("an unreported completion");
+    assert_eq!(completed.id(), fixture.generation_id);
+    assert_eq!(updater.pending_completed_ids(), Vec::<String>::new());
+
     assert_eq!(updater.retain(&[]).unwrap(), vec![fixture.generation_id]);
     assert_eq!(updater.generations().unwrap().len(), 0);
 }
@@ -653,5 +665,91 @@ fn drop_during_check_prevents_auto_apply() {
         fixture.requests_for_artifacts(),
         0,
         "drop during check must not start auto-apply"
+    );
+}
+
+#[test]
+fn progress_and_plan_account_for_locally_reused_artifacts() {
+    let spu = plugin("spu", 1, 16 * 1024);
+    let uade = plugin("uade", 2, 16 * 1024);
+    let mut routes = HashMap::new();
+    routes.insert(
+        format!("/{}", spu.path),
+        Body::instant(spu.bytes.clone(), "\"spu\""),
+    );
+    routes.insert(
+        format!("/{}", uade.path),
+        Body::throttled(
+            uade.bytes.clone(),
+            "\"uade\"",
+            512,
+            Duration::from_millis(10),
+        ),
+    );
+
+    let mut channel = FixtureChannel::init(now());
+    let gen1_id = channel.publish(
+        &manifest_of(1, REVISION, std::slice::from_ref(&spu.entry)),
+        now(),
+    );
+    let mut fixture = Fixture {
+        channel,
+        server: FixtureServer::start(routes),
+        dir: TempDir::new().expect("a scratch directory"),
+        payloads: vec![spu, uade],
+        generation_id: gen1_id.clone(),
+        workers: NonZeroUsize::new(1).expect("at least one worker"),
+    };
+
+    // Install generation 1 (`spu`), then evict `spu` from the download cache.
+    let updater = fixture.updater(true);
+    assert!(updater.tick());
+    settle(&updater);
+    assert_eq!(updater.next_completed().unwrap().id(), gen1_id);
+    let spu_sha = fixture.payloads[0].entry["sha256"].as_str().unwrap();
+    assert!(updater.evict_cached(spu_sha));
+    let spu_route = format!("/{}", fixture.payloads[0].path);
+    let spu_requests_after_gen1 = fixture.server.request_count(&spu_route);
+
+    // Publish generation 2 containing reused `spu` + new throttled `uade`.
+    let gen2_id = fixture.channel.publish(
+        &manifest_of(
+            2,
+            "def5678",
+            &[
+                fixture.payloads[0].entry.clone(),
+                fixture.payloads[1].entry.clone(),
+            ],
+        ),
+        now(),
+    );
+    let updater2 = fixture.updater(false);
+    assert!(updater2.check_now(Priority::User));
+    settle(&updater2);
+
+    let plan = updater2.poll().available.expect("gen2 plan");
+    assert_eq!(plan.generation_id, gen2_id);
+    assert_eq!(
+        plan.cached_bytes,
+        fixture.payloads[0].bytes.len() as u64,
+        "reused artifact must count in Plan::cached_bytes"
+    );
+    assert_eq!(
+        plan.bytes_to_fetch(),
+        fixture.payloads[1].bytes.len() as u64
+    );
+
+    assert!(updater2.apply(&plan, Priority::User));
+    let progress = wait_for_progress(&updater2);
+    assert!(
+        progress >= 0.5,
+        "progress during apply must include the 50% reused artifact, got {progress}"
+    );
+    settle(&updater2);
+    assert_eq!(updater2.next_completed().unwrap().id(), gen2_id);
+    assert_eq!(
+        fixture.server.request_count(&spu_route),
+        spu_requests_after_gen1,
+        "reused artifact must not be fetched again"
     );
 }

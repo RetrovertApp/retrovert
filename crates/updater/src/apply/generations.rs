@@ -634,3 +634,110 @@ fn apply_cancellable_stops_mid_acquire_on_cancel_flag_and_frees_slots() {
     // Every queue slot was released when `Acquisition` dropped.
     assert_all_slots_free(&queue, &server, &spu);
 }
+
+#[test]
+fn a_cache_hit_with_mismatched_size_is_refused_and_evicted() {
+    let fixture = Fixture::new();
+    let install = fixture.install_root();
+    let applier = fixture.applier(install.clone());
+
+    // Populate the cache with `spu`.
+    applier
+        .apply(&fixture.pair("installed"), Priority::User)
+        .expect("initial apply");
+    assert!(fixture.cached(&fixture.spu));
+
+    // Craft a plan naming the same digest with a wrong expected size.
+    let mut wrong_size = artifact("spu", SPU, &fixture.spu);
+    wrong_size.size += 1;
+    let doomed = plan(&generation_id("wrong-cache-size"), vec![wrong_size]);
+
+    let err = applier.apply(&doomed, Priority::User).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::Artifact {
+                name,
+                source: Failure::Size { expected, actual },
+            } if name == "spu"
+                && *expected == fixture.spu.len() as u64 + 1
+                && *actual == fixture.spu.len() as u64
+        ),
+        "expected size failure on cache hit, got: {err}"
+    );
+    assert!(
+        !fixture.cached(&fixture.spu),
+        "mismatched cache entry must be evicted"
+    );
+    assert!(install.resolve(&doomed.generation_id).is_none());
+}
+
+#[test]
+fn apply_reuses_unchanged_artifacts_from_installed_generations_when_cache_is_empty() {
+    let fixture = Fixture::new();
+    let install = fixture.install_root();
+    let applier = fixture.applier(install.clone());
+
+    // Install generation 1 and evict the download cache, as catalog clean_up does.
+    let gen1 = applier
+        .apply(
+            &plan(
+                &generation_id("gen1"),
+                vec![artifact("spu", SPU, &fixture.spu)],
+            ),
+            Priority::User,
+        )
+        .expect("gen1");
+    fixture
+        .queue
+        .transport()
+        .cache()
+        .evict(&digest(&fixture.spu));
+    assert!(!fixture.cached(&fixture.spu));
+    let downloads_after_gen1 = fixture.downloads();
+
+    // Generation 2 reuses `spu` and adds `uade`. Only `uade` should hit the wire.
+    let gen2 = applier
+        .apply(
+            &plan(
+                &generation_id("gen2"),
+                vec![
+                    artifact("spu", SPU, &fixture.spu),
+                    artifact("uade", UADE, &fixture.uade),
+                ],
+            ),
+            Priority::User,
+        )
+        .expect("gen2");
+    assert_eq!(
+        fixture.downloads(),
+        downloads_after_gen1 + 1,
+        "reused artifact must not be re-downloaded"
+    );
+    assert_eq!(fs::read(gen2.dir().join(SPU)).unwrap(), fixture.spu);
+    assert_eq!(fs::read(gen2.dir().join(UADE)).unwrap(), fixture.uade);
+
+    // If the local installed copy is corrupted, reuse must refuse it and fall
+    // back to fetching good bytes from the server.
+    let rotted: Vec<u8> = fixture.spu.iter().map(|b| !b).collect();
+    fs::write(gen1.dir().join(SPU), &rotted).unwrap();
+    fs::write(gen2.dir().join(SPU), &rotted).unwrap();
+    fixture
+        .queue
+        .transport()
+        .cache()
+        .evict(&digest(&fixture.spu));
+    let downloads_before_gen3 = fixture.downloads();
+
+    let gen3 = applier
+        .apply(
+            &plan(
+                &generation_id("gen3"),
+                vec![artifact("spu", SPU, &fixture.spu)],
+            ),
+            Priority::User,
+        )
+        .expect("gen3 falls back to network");
+    assert_eq!(fixture.downloads(), downloads_before_gen3 + 1);
+    assert_eq!(fs::read(gen3.dir().join(SPU)).unwrap(), fixture.spu);
+}

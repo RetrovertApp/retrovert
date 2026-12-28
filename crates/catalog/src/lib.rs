@@ -14,6 +14,7 @@
 mod payload;
 mod record;
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,12 +42,23 @@ pub fn active_payload_dir(root: &Path) -> Option<PathBuf> {
         .then_some(dir)
 }
 
+/// Exclusive cross-process lock file held beneath the catalog root.
+const LOCK_FILE: &str = ".catalog.lock";
+
 /// Constructing the catalog failed; everything after construction is not
 /// fatal and lands in the activation record instead.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the updater could not be constructed")]
     Updater(#[source] retrovert_updater::Error),
+    #[error("catalog root lock {} is already held by another instance", path.display())]
+    Locked { path: PathBuf },
+    #[error("could not acquire catalog root lock {}", path.display())]
+    Lock {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Everything one catalog is configured with.
@@ -135,15 +147,23 @@ pub struct PluginCatalog {
     /// The generation whose plugin set the backend currently holds.
     loaded: Option<String>,
     booted: bool,
+    /// Exclusive lock on the catalog root. Declared last so `updater` stops
+    /// and joins its worker threads before the OS lock is released on drop.
+    _root_lock: File,
 }
 
 impl PluginCatalog {
     /// A catalog over `config`, fetching nothing yet.
     ///
+    /// Acquires an exclusive lock on `config.root` so two instances sharing
+    /// the same root cannot interleave trust-floor updates, staging writes,
+    /// or retention cleanup.
+    ///
     /// The backend starts empty; the first [`PluginCatalog::tick`] or
     /// [`PluginCatalog::mount`] re-probes the recorded active generation from
     /// disk, falling back to the newest one that loads clean.
     pub fn new(config: CatalogConfig) -> Result<Self, Error> {
+        let root_lock = acquire_root_lock(&config.root)?;
         let payloads = PayloadStore::new(config.root.join("payloads"));
         let log = ActivationLog::load(config.root.join("activation.json"));
         let updater = Updater::new(UpdaterConfig {
@@ -166,6 +186,7 @@ impl PluginCatalog {
             boot_queue: Vec::new(),
             loaded: None,
             booted: false,
+            _root_lock: root_lock,
         })
     }
 
@@ -316,8 +337,8 @@ impl PluginCatalog {
             );
             self.loaded = Some(generation.id().to_string());
             self.log.activated(generation.id());
-            self.boot_queue.clear();
             self.clean_up(&generation);
+            self.boot_queue.clear();
         } else {
             let detail = describe(&report, expected);
             log::error!("catalog: {} was refused: {detail}", generation.id());
@@ -397,15 +418,24 @@ impl PluginCatalog {
 
     /// Collect what the activation of `activated` retired.
     ///
-    /// Live is the active generation and the fallback pin; everything else —
-    /// older generations, their payload trees, and the archives the download
-    /// cache still holds for this set — goes. Runs at the activation
-    /// boundary, where nothing renders.
+    /// Live is the active generation, the fallback pin, any pending or
+    /// boot-queue candidates, and any generations the updater has completed
+    /// but not yet handed off. Everything else — older generations, their
+    /// payload trees, and the archives the download cache still holds for
+    /// this set — goes. Runs at the activation boundary, where nothing
+    /// renders.
     fn clean_up(&mut self, activated: &Generation) {
         let mut live = vec![activated.id().to_string()];
         if let Some(previous) = self.log.previous() {
             live.push(previous.to_string());
         }
+        if let Some(pending) = self.pending.as_ref() {
+            live.push(pending.id().to_string());
+        }
+        for candidate in &self.boot_queue {
+            live.push(candidate.id().to_string());
+        }
+        live.extend(self.updater.pending_completed_ids());
         match self.updater.retain(&live) {
             Ok(removed) if !removed.is_empty() => {
                 log::info!("catalog: retired {}", removed.join(", "));
@@ -431,6 +461,29 @@ impl PluginCatalog {
     fn inject_pending(&mut self, generation: Generation) {
         self.booted = true;
         self.pending = Some(generation);
+    }
+}
+
+fn acquire_root_lock(root: &Path) -> Result<File, Error> {
+    std::fs::create_dir_all(root).map_err(|source| Error::Lock {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let path = root.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|source| Error::Lock {
+            path: path.clone(),
+            source,
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::Locked { path }),
+        Err(TryLockError::Error(source)) => Err(Error::Lock { path, source }),
     }
 }
 
@@ -483,7 +536,7 @@ mod tests {
         )
     }
 
-    fn catalog(root: &Path) -> PluginCatalog {
+    fn catalog_config(root: &Path) -> CatalogConfig {
         let channel = ChannelConfig {
             // Nothing listens here: construction parses the root and fetches
             // nothing, and a check that does run is refused instantly.
@@ -494,7 +547,11 @@ mod tests {
         // Keep the schedule from ever coming due under test.
         config.check_interval = Duration::from_secs(1_000_000);
         config.auto_apply = false;
-        PluginCatalog::new(config).expect("a catalog")
+        config
+    }
+
+    fn catalog(root: &Path) -> PluginCatalog {
+        PluginCatalog::new(catalog_config(root)).expect("a catalog")
     }
 
     fn generation_id(seed: &str) -> String {
@@ -855,5 +912,78 @@ mod tests {
         cat2.tick(&mut be2);
         assert_eq!(cat2.active_generation(), None);
         assert_eq!(cat2.history().len(), 1);
+    }
+
+    #[test]
+    fn exclusive_root_lock_refuses_second_catalog_until_first_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = catalog(dir.path());
+
+        let err = match PluginCatalog::new(catalog_config(dir.path())) {
+            Ok(_) => panic!("second catalog on locked root must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::Locked { ref path } if path == &dir.path().join(LOCK_FILE)),
+            "unexpected error: {err}"
+        );
+
+        drop(first);
+        let second = PluginCatalog::new(catalog_config(dir.path()));
+        assert!(second.is_ok(), "lock must be released when catalog drops");
+    }
+
+    #[test]
+    fn clean_up_preserves_boot_queue_and_pending_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = generation_id("a");
+        let newer = generation_id("b");
+        install(dir.path(), &older, &[]);
+        std::thread::sleep(Duration::from_millis(20));
+        install(dir.path(), &newer, &[]);
+        fs::write(
+            dir.path().join("activation.json"),
+            serde_json::json!({ "schema": 1, "active": older }).to_string(),
+        )
+        .unwrap();
+
+        let mut catalog = catalog(dir.path());
+        let mut backend = backend();
+        // Boot activates the recorded active generation while `newer` is still
+        // in `boot_queue`; clean_up must not delete `newer`.
+        catalog.tick(&mut backend);
+        assert_eq!(catalog.active_generation(), Some(older.as_str()));
+        assert!(
+            catalog.find(&newer).is_some(),
+            "newer boot-queue generation must survive initial activation clean_up"
+        );
+
+        // A pending generation waiting for activation must also survive clean_up
+        // (both its generation directory and its payload tree).
+        let pending_id = generation_id("c");
+        let stale_id = generation_id("d");
+        install(dir.path(), &pending_id, &[]);
+        install(dir.path(), &stale_id, &[]);
+        fs::create_dir_all(dir.path().join("payloads").join(&pending_id)).unwrap();
+        fs::create_dir_all(dir.path().join("payloads").join(&stale_id)).unwrap();
+
+        let active_gen = catalog.find(&older).expect("active generation");
+        let pending_gen = catalog.find(&pending_id).expect("pending generation");
+        catalog.pending = Some(pending_gen);
+        catalog.clean_up(&active_gen);
+
+        assert!(
+            catalog.find(&pending_id).is_some(),
+            "pending generation must survive clean_up"
+        );
+        assert!(
+            dir.path().join("payloads").join(&pending_id).exists(),
+            "pending generation payload must survive clean_up"
+        );
+        assert!(
+            catalog.find(&stale_id).is_none(),
+            "unreferenced stale generation must be retired"
+        );
+        assert!(!dir.path().join("payloads").join(&stale_id).exists());
     }
 }

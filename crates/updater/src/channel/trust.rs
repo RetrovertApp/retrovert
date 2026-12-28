@@ -7,11 +7,13 @@
 //! unexpired — chain is accepted. The metadata half alone does not close that,
 //! because metadata that has since expired no longer seeds a floor at all.
 
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sigstore_tuf::{FileStore, MetadataStore, TrustedMetadataSet};
+use sigstore_tuf::{FileStore, TrustedMetadataSet};
 
 use super::error::{Error, Result};
 
@@ -38,9 +40,10 @@ pub struct Floor {
     /// against. A host whose `Date` walks backwards past this is refused —
     /// the freeze it would enable is the version floor's blind spot.
     ///
-    /// Only a check whose chain verified records one, so a lied-forward time
-    /// cannot poison it: metadata reads as expired at any instant past its
-    /// signed lifetime, and a check that fails records nothing.
+    /// Only a check whose chain verified records one, and [`super::HostDate`]
+    /// rejects network/local clock skew beyond its bound, so neither a fast
+    /// local clock nor a lied-forward `Date` header can pin `verified_at` far
+    /// into the future within the metadata's signed lifetime.
     pub verified_at: i64,
 }
 
@@ -153,28 +156,85 @@ impl TrustStore {
         serde_json::from_slice(&bytes).map_err(|e| Error::trust(path, e))
     }
 
-    /// Record `floor` as the new refusal boundary.
+    /// Record `floor` as the new refusal boundary, durably (`fsync` file + dir).
     pub(super) fn record(&self, floor: &Floor) -> Result<()> {
-        let bytes = serde_json::to_vec(floor).map_err(|e| Error::trust(self.floor_path(), e))?;
-        // Through the metadata store's blob writer, so the record lands
-        // atomically and a crash mid-write cannot leave a truncated floor.
-        self.state()
-            .store(FLOOR_FILE, &bytes)
-            .map_err(|e| Error::trust(self.floor_path(), e))
+        let path = self.floor_path();
+        let bytes = serde_json::to_vec(floor).map_err(|e| Error::trust(&path, e))?;
+        write_durable(&self.dir, &path, &bytes).map_err(|e| Error::trust(path, e))
     }
 
     /// The store verified metadata is written through to.
-    pub(super) fn metadata(&self) -> FileStore {
-        FileStore::new(self.dir.join(METADATA_DIR))
-    }
-
-    fn state(&self) -> FileStore {
-        FileStore::new(&self.dir)
+    ///
+    /// Ensures the trust directory exists durably (on Unix, fsyncing any newly
+    /// created parent directories) before `FileStore` writes beneath it.
+    pub(super) fn metadata(&self) -> Result<FileStore> {
+        create_dir_all_durable(&self.dir).map_err(|e| Error::trust(&self.dir, e))?;
+        Ok(FileStore::new(self.dir.join(METADATA_DIR)))
     }
 
     fn floor_path(&self) -> PathBuf {
         self.dir.join(FLOOR_FILE)
     }
+}
+
+/// Write `bytes` to `path` beneath `dir` via a sibling temp file, fsyncing the
+/// file before atomic rename and (on Unix) fsyncing `dir` plus any newly
+/// created parent directories.
+///
+/// On Windows, `tmp.as_file().sync_all()` flushes the file data before
+/// `tempfile::NamedTempFile::persist` replaces `path` atomically; Windows does
+/// not support `File::open(dir).sync_all()` (`ERROR_ACCESS_DENIED`), and safe
+/// Rust `std` does not expose `MOVEFILE_WRITE_THROUGH`.
+fn write_durable(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    create_dir_all_durable(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    sync_dir(dir)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_dir_all_durable(dir: &Path) -> std::io::Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut parents_to_sync = Vec::new();
+    let mut cursor = dir;
+    while !cursor.exists() {
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                parents_to_sync.push(parent);
+                cursor = parent;
+            }
+            Some(_) => {
+                parents_to_sync.push(Path::new("."));
+                break;
+            }
+            None => break,
+        }
+    }
+    fs::create_dir_all(dir)?;
+    for parent in parents_to_sync.into_iter().rev() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_dir_all_durable(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -309,5 +369,31 @@ mod tests {
         std::fs::write(dir.path().join(FLOOR_FILE), br#"{"timestamp":7}"#).unwrap();
 
         assert_eq!(store.floor().unwrap(), versions(0, 7, 0, 0));
+    }
+
+    #[test]
+    fn record_overwrites_durably_and_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore::new(dir.path().join("trust"));
+
+        let first = Floor {
+            verified_at: 1_700_000_000,
+            ..versions(1, 2, 2, 2)
+        };
+        let second = Floor {
+            verified_at: 1_700_000_500,
+            ..versions(2, 5, 4, 3)
+        };
+
+        store.record(&first).unwrap();
+        assert_eq!(store.floor().unwrap(), first);
+        store.record(&second).unwrap();
+        assert_eq!(store.floor().unwrap(), second);
+
+        let entries: Vec<String> = fs::read_dir(store.dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![FLOOR_FILE.to_string()]);
     }
 }

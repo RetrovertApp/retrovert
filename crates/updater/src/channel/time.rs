@@ -22,6 +22,16 @@ use super::error::{Error, Result};
 use super::source;
 use crate::transport::Transport;
 
+/// Maximum tolerated divergence between the host's `Date` header and the local
+/// wall clock.
+///
+/// A wider gap means either the local clock or the edge header is seriously
+/// skewed. Skipping the check rather than taking `reported.max(local)` stops a
+/// transiently fast clock or bogus header from pinning `Floor::verified_at` up
+/// to the metadata's 90-day lifetime in the future and locking out updates once
+/// clocks recover.
+const MAX_CLOCK_SKEW_SECS: u64 = 24 * 60 * 60;
+
 /// A verification time obtained from the network.
 ///
 /// Constructing one is the claim that the instant did not come from the local
@@ -46,8 +56,8 @@ impl NetworkTime {
 /// A source of verification time.
 pub trait Clock: Send + Sync {
     /// The current time as the network reports it, or `None` when the network
-    /// could not be asked. `None` skips the check; it never means "use the
-    /// local clock".
+    /// could not be asked or reported a time outside the tolerated clock-skew
+    /// bound. `None` skips the check; it never means "use the local clock".
     fn network_time(&self) -> Option<NetworkTime>;
 }
 
@@ -100,10 +110,7 @@ impl Clock for HostDate {
             .ok()?
             .date?;
         let reported = parse_http_date(&date)?;
-        Some(NetworkTime::new(verification_time(
-            reported,
-            Timestamp::now(),
-        )))
+        verification_time(reported, Timestamp::now()).map(NetworkTime::new)
     }
 }
 
@@ -114,15 +121,18 @@ fn parse_http_date(value: &str) -> Option<Timestamp> {
         .map(|zoned| zoned.timestamp())
 }
 
-/// The instant a check verifies against: the host's word, but never earlier
-/// than this machine's own clock says it is.
+/// The instant a check verifies against: the later of the host's word and the
+/// local clock, provided the two agree within [`MAX_CLOCK_SKEW_SECS`].
 ///
-/// Taking the later of the two means backdating a check needs the local clock
-/// moved as well as the `Date` header. A local clock running fast can only
-/// fail closed — valid metadata reads as expired until the clock is fixed —
-/// never accept anything stale.
-fn verification_time(reported: Timestamp, local: Timestamp) -> Timestamp {
-    reported.max(local)
+/// Taking the later of the two means backdating a check within the skew window
+/// needs the local clock moved as well as the `Date` header. Rejecting skew
+/// beyond the bound fails closed without persisting a poisoned `verified_at`
+/// far into the future.
+fn verification_time(reported: Timestamp, local: Timestamp) -> Option<Timestamp> {
+    if reported.as_second().abs_diff(local.as_second()) > MAX_CLOCK_SKEW_SECS {
+        return None;
+    }
+    Some(reported.max(local))
 }
 
 #[cfg(test)]
@@ -156,9 +166,30 @@ mod tests {
 
         // A backdated Date is lifted to the local clock; an honest Date on a
         // slow local clock is taken as reported.
-        assert_eq!(verification_time(earlier, later), later);
-        assert_eq!(verification_time(later, earlier), later);
-        assert_eq!(verification_time(later, later), later);
+        assert_eq!(verification_time(earlier, later), Some(later));
+        assert_eq!(verification_time(later, earlier), Some(later));
+        assert_eq!(verification_time(later, later), Some(later));
+    }
+
+    #[test]
+    fn excessive_clock_skew_in_either_direction_is_refused() {
+        let base: Timestamp = "2026-08-15T12:00:00Z".parse().unwrap();
+        let at_limit =
+            Timestamp::from_second(base.as_second() + i64::try_from(MAX_CLOCK_SKEW_SECS).unwrap())
+                .unwrap();
+        let just_over = Timestamp::from_second(at_limit.as_second() + 1).unwrap();
+        let way_ahead = Timestamp::from_second(base.as_second() + 60 * 24 * 60 * 60).unwrap();
+
+        // Exact boundary is admitted; one second over is refused.
+        assert_eq!(verification_time(base, at_limit), Some(at_limit));
+        assert_eq!(verification_time(at_limit, base), Some(at_limit));
+        assert_eq!(verification_time(base, just_over), None);
+        assert_eq!(verification_time(just_over, base), None);
+
+        // Neither a 60-day-fast local clock nor a 60-day-ahead edge header can
+        // produce a verification time that would poison `verified_at`.
+        assert_eq!(verification_time(base, way_ahead), None);
+        assert_eq!(verification_time(way_ahead, base), None);
     }
 
     #[test]

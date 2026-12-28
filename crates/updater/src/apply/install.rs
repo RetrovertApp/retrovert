@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 use sigstore_tuf::{FileStore, MetadataStore};
 
+use crate::transport::ArtifactDigest;
+
 use super::error::{Error, Result};
 
 /// The record schema this build reads and writes.
@@ -162,11 +164,29 @@ impl InstallRoot {
     /// writing.
     ///
     /// Returns the ids that were removed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn retain(&self, live: &[String]) -> Result<Vec<String>> {
+        self.retain_where(live, |_| false)
+    }
+
+    /// Like [`InstallRoot::retain`], additionally preserving any generation for
+    /// which `is_protected` returns `true` while holding the publish lock.
+    pub(crate) fn retain_where(
+        &self,
+        live: &[String],
+        is_protected: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>> {
         let live: HashSet<&str> = live.iter().map(String::as_str).collect();
         let mut removed = Vec::new();
         for id in self.ids()? {
-            if live.contains(id.as_str()) || self.publishing().contains_key(&id) {
+            if live.contains(id.as_str()) {
+                continue;
+            }
+            // Hold the publishing mutex across the claim check and deletion so
+            // a concurrent `claim(&id)` cannot begin writing into a directory
+            // that `retain` is deleting.
+            let publishing = self.publishing();
+            if publishing.contains_key(&id) || is_protected(&id) {
                 continue;
             }
             // The record goes first, so a collection interrupted partway
@@ -180,9 +200,40 @@ impl InstallRoot {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::install(dir, e)),
             }
+            drop(publishing);
             removed.push(id);
         }
         Ok(removed)
+    }
+
+    /// Map `(digest, size)` to an existing file inside any published generation
+    /// whose backing file still exists with the recorded length.
+    ///
+    /// Callers copying from these paths still verify size and SHA-256 before
+    /// trusting the bytes.
+    pub(crate) fn reusable_artifacts(&self) -> HashMap<(ArtifactDigest, u64), PathBuf> {
+        let mut found = HashMap::new();
+        let Ok(generations) = self.generations() else {
+            return found;
+        };
+        for generation in generations {
+            for artifact in generation.artifacts() {
+                let Ok(digest) = ArtifactDigest::from_hex(&artifact.sha256) else {
+                    continue;
+                };
+                let key = (digest, artifact.size);
+                if found.contains_key(&key) {
+                    continue;
+                }
+                let path = generation.path_of(artifact);
+                if fs::metadata(&path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == artifact.size)
+                {
+                    found.insert(key, path);
+                }
+            }
+        }
+        found
     }
 
     /// Take the publish claim on `id` for as long as the guard lives.
@@ -218,7 +269,7 @@ impl InstallRoot {
         })
     }
 
-    pub(super) fn dir_of(&self, id: &str) -> PathBuf {
+    pub(crate) fn dir_of(&self, id: &str) -> PathBuf {
         self.root.join(id)
     }
 
@@ -460,5 +511,45 @@ mod tests {
 
         assert!(unwound.is_err());
         assert!(root.publishing().is_empty());
+    }
+
+    #[test]
+    fn concurrent_claim_and_retain_never_delete_a_claimed_directory() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = InstallRoot::new(dir.path().join("install"));
+        let janitor = root.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_janitor = Arc::clone(&stop);
+        let start = Arc::new(Barrier::new(2));
+        let start_janitor = Arc::clone(&start);
+
+        let handle = std::thread::spawn(move || {
+            start_janitor.wait();
+            while !stop_janitor.load(Ordering::Acquire) {
+                janitor.retain(&[]).unwrap();
+            }
+        });
+
+        start.wait();
+        let gen_dir = root.dir_of(GEN_B);
+        let payload = gen_dir.join("spu.tar.zst");
+        for _ in 0..200 {
+            let _claim = root.claim(GEN_B);
+            fs::create_dir_all(&gen_dir).unwrap();
+            fs::write(&payload, b"payload").unwrap();
+            assert!(
+                payload.exists(),
+                "retain deleted a file while a publish claim was held"
+            );
+        }
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        assert!(root.publishing().is_empty());
+        let _ = root.retain(&[]).unwrap();
+        assert!(!gen_dir.exists());
     }
 }

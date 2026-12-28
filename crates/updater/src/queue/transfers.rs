@@ -878,3 +878,89 @@ fn only_the_tls_only_bounded_get_refuses_a_plaintext_host() {
     // the URL the caller started with.
     assert!(transport.get_bounded_over_tls(&url, SMALL_SIZE).is_err());
 }
+
+#[test]
+fn concurrent_requests_for_same_digest_serialize_and_share_cache() {
+    let fixture = Fixture::with_workers(4);
+    let ids: Vec<EntryId> = (0..4)
+        .map(|_| fixture.queue(fixture.request(LARGE_A, Priority::User)))
+        .collect();
+
+    assert!(
+        wait_for(TERMINAL_TIMEOUT, || {
+            assert!(
+                fixture.downloading(&ids) <= 1,
+                "at most one worker may transfer a given digest at once"
+            );
+            ids.iter()
+                .all(|&id| fixture.queue.state(id) == State::Complete)
+        }),
+        "all duplicate-digest transfers must complete"
+    );
+
+    for &id in &ids {
+        assert_eq!(fixture.cached(id), fixture.large_a);
+    }
+    let get_count = fixture
+        .server
+        .records()
+        .iter()
+        .filter(|r| r.path == LARGE_A && r.method == "GET")
+        .count();
+    assert_eq!(
+        get_count, 1,
+        "only the first transfer should download; the rest must hit cache"
+    );
+}
+
+#[test]
+fn concurrent_same_digest_failure_evicts_before_next_transfer_starts() {
+    let fixture = Fixture::with_workers(2);
+    let digest = digest_of(&fixture.small);
+
+    // First request points at a body whose bytes do not match `digest`, so it
+    // will stream, fail digest validation, and evict. Second request points at
+    // the genuine route for the same digest and must run cleanly afterwards.
+    let bad = fixture.queue(Request {
+        url: fixture.server.url(LARGE_A),
+        digest,
+        expected_size: Some(len_of(&fixture.small)),
+        priority: Priority::User,
+    });
+    let good = fixture.queue(Request {
+        url: fixture.server.url(SMALL),
+        digest,
+        expected_size: Some(len_of(&fixture.small)),
+        priority: Priority::Background,
+    });
+
+    assert_eq!(fixture.wait_terminal(bad), State::Failed);
+    assert_eq!(fixture.wait_terminal(good), State::Complete);
+    assert_eq!(fixture.cached(good), fixture.small);
+}
+
+#[test]
+fn concurrent_same_digest_zero_byte_failure_does_not_unlink_next_transfer() {
+    let fixture = Fixture::with_workers(2);
+    let digest = digest_of(&fixture.small);
+
+    // First request hits a missing route (404, 0 bytes written), exercising
+    // `Download::drop`'s zero-byte discard path. It must drop before the
+    // digest claim releases so the second transfer's file is never unlinked.
+    let missing = fixture.queue(Request {
+        url: fixture.server.url("/missing-artifact"),
+        digest,
+        expected_size: Some(len_of(&fixture.small)),
+        priority: Priority::User,
+    });
+    let good = fixture.queue(Request {
+        url: fixture.server.url(SMALL),
+        digest,
+        expected_size: Some(len_of(&fixture.small)),
+        priority: Priority::Background,
+    });
+
+    assert_eq!(fixture.wait_terminal(missing), State::Failed);
+    assert_eq!(fixture.wait_terminal(good), State::Complete);
+    assert_eq!(fixture.cached(good), fixture.small);
+}
