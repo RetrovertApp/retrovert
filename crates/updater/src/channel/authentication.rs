@@ -481,5 +481,5 @@ fn the_live_channel_authenticates() {
     let mut channel = Channel::https(&transport, &base_url, root, TrustStore::new(trust.path()))
         .expect("an https channel");
     let resolved = authenticated(channel.authenticate().expect("the live channel"));
-    assert!(!resolved.generation_id.is_empty());
+    assert_ne!(resolved.generation_id, "");
 }

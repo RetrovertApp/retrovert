@@ -367,7 +367,7 @@ mod tests {
 
         fs::write(root.root().join(record_name(GEN_A)), b"{ not json").unwrap();
         assert!(root.resolve(GEN_A).is_none());
-        assert!(root.generations().unwrap().is_empty());
+        assert_eq!(root.generations().unwrap(), Vec::new());
     }
 
     #[test]
@@ -387,8 +387,8 @@ mod tests {
         let root = InstallRoot::new(dir.path().join("absent"));
 
         assert!(root.resolve(GEN_A).is_none());
-        assert!(root.generations().unwrap().is_empty());
-        assert!(root.retain(&[]).unwrap().is_empty());
+        assert_eq!(root.generations().unwrap(), Vec::new());
+        assert_eq!(root.retain(&[]).unwrap(), Vec::<String>::new());
     }
 
     #[test]
@@ -429,7 +429,7 @@ mod tests {
         let janitor = root.clone();
         {
             let _claim = root.claim(GEN_B);
-            assert!(janitor.retain(&[]).unwrap().is_empty());
+            assert_eq!(janitor.retain(&[]).unwrap(), Vec::<String>::new());
             assert!(landing.exists());
         }
         assert_eq!(janitor.retain(&[]).unwrap(), [GEN_B]);
@@ -444,7 +444,7 @@ mod tests {
         let first = root.claim(GEN_A);
         let second = root.claim(GEN_A);
         drop(first);
-        assert!(root.retain(&[]).unwrap().is_empty());
+        assert_eq!(root.retain(&[]).unwrap(), Vec::<String>::new());
         drop(second);
         assert_eq!(root.retain(&[]).unwrap(), [GEN_A]);
     }

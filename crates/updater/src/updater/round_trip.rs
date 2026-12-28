@@ -440,7 +440,7 @@ fn expired_channel_metadata_is_refused_until_a_resign_clears_it() {
             Conclusion::Failed
         );
         assert_eq!(status.available, None);
-        assert!(updater.generations().unwrap().is_empty());
+        assert_eq!(updater.generations().unwrap(), Vec::new());
         assert_eq!(release.fetches(), 0, "nothing expired is ever fetched");
     }
 
@@ -560,7 +560,7 @@ fn the_live_channel_round_trips() {
     let generation = updater
         .next_completed()
         .unwrap_or_else(|| panic!("the live channel installed nothing: {status:?}"));
-    assert!(!generation.id().is_empty());
+    assert_ne!(generation.id(), "");
 
     assert!(updater.check_now(Priority::Background));
     settle_within(&updater, LIVE_SETTLE);

@@ -213,21 +213,24 @@ mod tests {
     #[test]
     fn walk_lists_files_under_every_directory_in_a_stable_order() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join("b/inner")).expect("mkdir");
-        std::fs::write(dir.path().join("b/inner/z.mod"), b"").expect("write");
+        let inner = dir.path().join("b").join("inner");
+        std::fs::create_dir_all(&inner).expect("mkdir");
+        std::fs::write(inner.join("z.mod"), b"").expect("write");
         std::fs::write(dir.path().join("a.xm"), b"").expect("write");
-        std::fs::write(dir.path().join("b/y.it"), b"").expect("write");
+        std::fs::write(dir.path().join("b").join("y.it"), b"").expect("write");
         let first = walk(dir.path());
-        let names: Vec<_> = first
+        let relative: Vec<_> = first
             .iter()
-            .map(|p| {
-                p.strip_prefix(dir.path())
-                    .expect("under root")
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            .map(|p| p.strip_prefix(dir.path()).expect("under root"))
             .collect();
-        assert_eq!(names, ["a.xm", "b/inner/z.mod", "b/y.it"]);
+        assert_eq!(
+            relative,
+            [
+                PathBuf::from_iter(["a.xm"]),
+                PathBuf::from_iter(["b", "inner", "z.mod"]),
+                PathBuf::from_iter(["b", "y.it"]),
+            ]
+        );
         assert_eq!(walk(dir.path()), first);
         assert_eq!(walk(&dir.path().join("missing")), Vec::<PathBuf>::new());
     }
