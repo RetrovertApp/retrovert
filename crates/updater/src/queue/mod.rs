@@ -431,24 +431,25 @@ fn process(shared: &Arc<Shared>, worker: usize, index: usize) {
         return;
     }
 
-    let download = match shared
-        .transport
-        .download(&request.url, &request.digest, true)
-    {
-        Ok(download) => Arc::new(download),
-        Err(error) => {
-            finish(
-                shared,
-                worker,
-                index,
-                None,
-                None,
-                State::Failed,
-                Some(Failure::Start(error.to_string())),
-            );
-            return;
-        }
-    };
+    let download =
+        match shared
+            .transport
+            .download(&request.url, &request.digest, request.expected_size, true)
+        {
+            Ok(download) => Arc::new(download),
+            Err(error) => {
+                finish(
+                    shared,
+                    worker,
+                    index,
+                    None,
+                    None,
+                    State::Failed,
+                    Some(Failure::Start(error.to_string())),
+                );
+                return;
+            }
+        };
 
     // A cancel that arrived while the transport was being set up.
     if slot.cancel_requested.load(Ordering::Acquire) {
@@ -880,9 +881,9 @@ impl Drop for TransferQueue {
     /// until all of them have exited.
     ///
     /// A cancel is observed between reads, so this waits out the reads in
-    /// flight. The streaming agent bounds connecting but deliberately not the
-    /// body — a large artifact on a slow link is not an error — so a peer that
-    /// stops sending without closing holds the drop open.
+    /// flight. The streaming agent bounds each stalled send, header wait, or
+    /// body read without capping total transfer duration, so a silent peer
+    /// cannot hold the drop open indefinitely.
     fn drop(&mut self) {
         self.shared.running.store(false, Ordering::Release);
         let handles = {

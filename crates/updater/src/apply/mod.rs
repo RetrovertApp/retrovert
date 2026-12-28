@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -100,17 +101,31 @@ impl Applier {
         self.completions.clone()
     }
 
-    /// Acquire everything `plan` names and publish it as a generation.
+    /// Convenience wrapper for tests that do not need a cancellation flag.
+    #[cfg(test)]
+    pub fn apply(&self, plan: &Plan, priority: Priority) -> Result<Generation> {
+        self.apply_cancellable(plan, priority, &AtomicBool::new(false))
+    }
+
+    /// Acquire everything `plan` names and publish it as a generation, stopping
+    /// early without queueing further transfers or publishing once `cancel` is
+    /// set.
     ///
     /// A plan whose generation is already installed returns it without
     /// fetching anything: a generation is named by the digest of the manifest
     /// that produced it, so an identical release set is the generation on disk
     /// rather than another copy of it.
     ///
-    /// Blocks until every artifact has landed or one of them has failed. A
-    /// failure leaves the installed generation untouched and quarantines the
-    /// download that caused it.
-    pub fn apply(&self, plan: &Plan, priority: Priority) -> Result<Generation> {
+    /// Blocks until every artifact has landed, `cancel` is observed, or one of
+    /// them has failed. A failure leaves the installed generation untouched and
+    /// quarantines the download that caused it.
+    pub fn apply_cancellable(
+        &self,
+        plan: &Plan,
+        priority: Priority,
+        cancel: &AtomicBool,
+    ) -> Result<Generation> {
+        check_cancelled(cancel, plan, 0, &[])?;
         // The id names a directory and the paths name files inside it. The
         // sanctioned flow produces both from a parsed manifest, but a plan is
         // plain data a consumer could have stored or rebuilt, so what reaches
@@ -118,7 +133,7 @@ impl Applier {
         refuse_unsafe_names(plan)?;
         let generation = match self.install.resolve(&plan.generation_id) {
             Some(installed) => installed,
-            None => self.publish(plan, priority)?,
+            None => self.publish(plan, priority, cancel)?,
         };
         self.completions.record(&generation);
         Ok(generation)
@@ -180,13 +195,14 @@ impl Applier {
         })
     }
 
-    fn publish(&self, plan: &Plan, priority: Priority) -> Result<Generation> {
+    fn publish(&self, plan: &Plan, priority: Priority, cancel: &AtomicBool) -> Result<Generation> {
         let _claim = self.install.claim(&plan.generation_id);
         let dir = self.install.dir_of(&plan.generation_id);
         refuse_collisions(&plan.artifacts)?;
         fs::create_dir_all(&dir).map_err(|e| Error::install(&dir, e))?;
 
-        let installed = self.acquire(plan, priority, &dir)?;
+        let installed = self.acquire(plan, priority, &dir, cancel)?;
+        check_cancelled(cancel, plan, plan.artifacts.len(), &[])?;
         self.install.record(&plan.generation_id, installed)
     }
 
@@ -195,7 +211,13 @@ impl Applier {
     /// Transfers run as concurrently as the queue allows: everything the queue
     /// has room for is in flight at once, and an artifact is placed as soon as
     /// it lands rather than after the slowest one has.
-    fn acquire(&self, plan: &Plan, priority: Priority, dir: &Path) -> Result<Vec<Installed>> {
+    fn acquire(
+        &self,
+        plan: &Plan,
+        priority: Priority,
+        dir: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Installed>> {
         let mut placed: Vec<Option<Installed>> = vec![None; plan.artifacts.len()];
         let mut queued = Acquisition::new(&self.queue);
         let mut next = 0;
@@ -204,6 +226,7 @@ impl Applier {
             let mut progressed = false;
 
             while next < plan.artifacts.len() {
+                check_cancelled(cancel, plan, next, &queued.active)?;
                 let artifact = &plan.artifacts[next];
                 let request = self.request_for(artifact, plan.release_version, priority)?;
                 let Some(id) = self.queue.queue(request) else {
@@ -214,6 +237,8 @@ impl Applier {
                 next += 1;
                 progressed = true;
             }
+
+            check_cancelled(cancel, plan, next, &queued.active)?;
 
             // Swept in place: an entry leaves the tracked list only once its
             // slot is free, so nothing is in the acquisition's blind spot if a
@@ -411,6 +436,27 @@ impl Completions {
         // propagate.
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn check_cancelled(
+    cancel: &AtomicBool,
+    plan: &Plan,
+    next: usize,
+    active: &[(EntryId, usize)],
+) -> Result<()> {
+    if !cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let name = active
+        .first()
+        .map(|&(_, index)| plan.artifacts[index].name.clone())
+        .or_else(|| {
+            plan.artifacts
+                .get(next)
+                .map(|artifact| artifact.name.clone())
+        })
+        .unwrap_or_else(|| plan.generation_id.clone());
+    Err(Error::Cancelled { name })
 }
 
 fn digest_of(artifact: &Artifact) -> Result<ArtifactDigest> {

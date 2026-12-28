@@ -21,9 +21,10 @@ mod round_trip;
 
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use crate::Artifact;
 use crate::apply::{Applier, Completions, Generation, InstallRoot};
@@ -118,6 +119,7 @@ impl Updater {
                 queue,
                 cache: Cache::new(&config.cache_dir),
                 auto_apply: config.auto_apply,
+                cancelled: AtomicBool::new(false),
                 schedule: Mutex::new(Schedule::new(config.check_interval)),
                 status: Mutex::new(status),
             }),
@@ -131,7 +133,7 @@ impl Updater {
     /// Meant for a frame loop: calling it every frame costs a clock read and a
     /// comparison until a check is due.
     pub fn tick(&self) -> bool {
-        let now = now_ms();
+        let now = Instant::now();
         if !lock(&self.inner.schedule).due(now) {
             return false;
         }
@@ -144,7 +146,7 @@ impl Updater {
     /// For a user asking and for a consumer's first-run escalation. Returns
     /// `false` while a check or an apply is already running.
     pub fn check_now(&self, priority: Priority) -> bool {
-        self.begin_check(now_ms(), priority)
+        self.begin_check(Instant::now(), priority)
     }
 
     /// Acquire `plan` and publish it as a generation, and report whether the
@@ -189,11 +191,14 @@ impl Updater {
         self.inner.queue.resume_all();
     }
 
-    /// Cancel every transfer in flight, failing the apply that queued them.
+    /// Cancel the running job and every transfer in flight.
     ///
-    /// The installed generation is not touched: a cancelled apply leaves the
-    /// consumer on whatever it was already running.
+    /// Stops an in-flight check from auto-applying, stops an apply from
+    /// queueing further transfers, and cancels queued transfers. The installed
+    /// generation is not touched: a cancelled apply leaves the consumer on
+    /// whatever it was already running.
     pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
         self.inner.queue.cancel_all();
     }
 
@@ -263,11 +268,11 @@ impl Updater {
         self.start(Job::Panic)
     }
 
-    fn begin_check(&self, now_ms: i64, priority: Priority) -> bool {
+    fn begin_check(&self, now: Instant, priority: Priority) -> bool {
         if !self.start(Job::Check { priority }) {
             return false;
         }
-        lock(&self.inner.schedule).attempted(now_ms);
+        lock(&self.inner.schedule).attempted(now);
         true
     }
 
@@ -279,6 +284,7 @@ impl Updater {
             if status.phase != Phase::Idle {
                 return false;
             }
+            self.inner.cancelled.store(false, Ordering::Release);
             status.phase = job.phase();
         }
         // The previous job set Idle as its last act, so this joins a thread
@@ -312,7 +318,7 @@ impl Drop for Updater {
     /// A check already talking to the host is not interruptible; it is bounded
     /// by the transport's own timeout.
     fn drop(&mut self) {
-        self.inner.queue.cancel_all();
+        self.cancel();
         if let Some(handle) = lock(&self.job).take() {
             let _ = handle.join();
         }
@@ -353,6 +359,7 @@ struct Inner {
     queue: Arc<TransferQueue>,
     cache: Cache,
     auto_apply: bool,
+    cancelled: AtomicBool,
     schedule: Mutex<Schedule>,
     status: Mutex<Status>,
 }
@@ -404,6 +411,9 @@ impl Inner {
     }
 
     fn run_check(&self, priority: Priority) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
         let installed = self.status().installed.clone();
         let outcome = lock(&self.checker).check(installed.as_deref());
         let last_check = lock(&self.checker).log().last().ok().flatten();
@@ -442,7 +452,7 @@ impl Inner {
         }
         drop(schedule);
 
-        if self.auto_apply {
+        if self.auto_apply && !self.cancelled.load(Ordering::Acquire) {
             if let Ok(Outcome::UpdateAvailable(plan)) = &outcome {
                 self.run_apply(plan, priority);
             }
@@ -455,7 +465,9 @@ impl Inner {
             status.phase = Phase::Applying;
             status.applying = Some(plan.clone());
         }
-        let applied = self.applier.apply(plan, priority);
+        let applied = self
+            .applier
+            .apply_cancellable(plan, priority, &self.cancelled);
 
         let mut status = self.status();
         status.applying = None;
@@ -517,12 +529,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn as_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
 }

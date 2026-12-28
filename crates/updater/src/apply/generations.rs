@@ -251,9 +251,9 @@ fn a_release_set_carrying_nothing_for_this_target_still_publishes_a_generation()
         .apply(&empty, Priority::Background)
         .expect("an apply");
 
-    assert!(generation.artifacts().is_empty());
+    assert_eq!(generation.artifacts(), []);
     assert!(install.resolve(&empty.generation_id).is_some());
-    assert!(fixture.server.records().is_empty());
+    assert_eq!(fixture.server.records().len(), 0);
 }
 
 #[test]
@@ -438,21 +438,12 @@ fn files_that_landed_before_the_failure_never_add_up_to_a_generation() {
     assert_eq!(install.generations().unwrap().len(), 1);
 }
 
-#[test]
-fn a_failed_apply_leaves_the_queue_with_every_slot_free() {
-    let fixture = Fixture::new();
-    let applier = fixture.applier(fixture.install_root());
-
-    let doomed = plan(&generation_id("doomed"), vec![fixture.impostor()]);
-    applier.apply(&doomed, Priority::User).unwrap_err();
-
-    // Nothing is left holding a slot: a full queue's worth of work still fits.
-    let queue = Arc::clone(&fixture.queue);
+fn assert_all_slots_free(queue: &TransferQueue, server: &FixtureServer, bytes: &[u8]) {
     let ids: Vec<_> = (0..QUEUE_MAX)
         .map(|_| {
             queue.queue(Request {
-                url: fixture.server.url(&format!("/{SPU}")),
-                digest: digest(&fixture.spu),
+                url: server.url(&format!("/{SPU}")),
+                digest: digest(bytes),
                 expected_size: None,
                 priority: Priority::Background,
             })
@@ -462,6 +453,18 @@ fn a_failed_apply_leaves_the_queue_with_every_slot_free() {
     for id in ids.into_iter().flatten() {
         let _ = queue.cancel(id);
     }
+}
+
+#[test]
+fn a_failed_apply_leaves_the_queue_with_every_slot_free() {
+    let fixture = Fixture::new();
+    let applier = fixture.applier(fixture.install_root());
+
+    let doomed = plan(&generation_id("doomed"), vec![fixture.impostor()]);
+    applier.apply(&doomed, Priority::User).unwrap_err();
+
+    // Nothing is left holding a slot: a full queue's worth of work still fits.
+    assert_all_slots_free(&fixture.queue, &fixture.server, &fixture.spu);
 }
 
 /// A release set can name more artifacts than the queue has slots, so the
@@ -542,4 +545,92 @@ fn retention_keeps_what_the_caller_names_and_removes_the_rest() {
     assert!(install.resolve(old.id()).is_none());
     assert_eq!(install.resolve(new.id()).as_ref(), Some(&new));
     assert!(new.dir().join(NESTED).is_file());
+}
+
+#[test]
+fn apply_cancellable_stops_before_queueing_when_flag_is_set() {
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = Fixture::new();
+    let install = fixture.install_root();
+    let applier = fixture.applier(install.clone());
+    let plan = fixture.pair("cancelled-before-start");
+
+    let cancel = AtomicBool::new(true);
+    let err = applier
+        .apply_cancellable(&plan, Priority::User, &cancel)
+        .unwrap_err();
+    assert!(matches!(err, Error::Cancelled { .. }), "{err}");
+    assert_eq!(fixture.downloads(), 0);
+    assert!(install.resolve(&plan.generation_id).is_none());
+}
+
+#[test]
+fn apply_cancellable_stops_mid_acquire_on_cancel_flag_and_frees_slots() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    // Long enough (64 * 20 ms = 1.28 s) that an uncancelled transfer cannot
+    // finish before the cancel flag flips, proving `Applier::acquire` itself
+    // aborts it.
+    let spu = body_bytes(11);
+    let uade = body_bytes(12);
+    let mut routes = HashMap::new();
+    routes.insert(
+        format!("/{SPU}"),
+        Body::throttled(spu.clone(), "\"spu\"", 64, Duration::from_millis(20)),
+    );
+    routes.insert(
+        format!("/{UADE}"),
+        Body::throttled(uade.clone(), "\"uade\"", 256, Duration::from_millis(20)),
+    );
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let server = Arc::new(FixtureServer::start(routes));
+    let queue = Arc::new(TransferQueue::with_config(
+        Transport::new(dir.path().join("cache")),
+        Config {
+            workers: 1,
+            ..Config::default()
+        },
+    ));
+    let install = InstallRoot::new(dir.path().join("install"));
+    let applier = Applier::new(Arc::clone(&queue), install.clone(), &server.url(""));
+    let bulk = plan(
+        &generation_id("cancel-mid-acquire"),
+        vec![artifact("spu", SPU, &spu), artifact("uade", UADE, &uade)],
+    );
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let watch = Arc::clone(&server);
+    let canceller = std::thread::spawn(move || {
+        // Wait until the first artifact is actively requested, then flip only
+        // the cancel flag (without `queue.cancel_all()`), so `Applier::acquire`
+        // itself must observe it and cancel active entries.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watch.request_count(&format!("/{SPU}")) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        flag.store(true, Ordering::Release);
+    });
+
+    let err = applier
+        .apply_cancellable(&bulk, Priority::User, &cancel)
+        .unwrap_err();
+    canceller.join().unwrap();
+
+    assert!(matches!(err, Error::Cancelled { .. }), "{err}");
+    assert!(install.resolve(&bulk.generation_id).is_none());
+    assert!(
+        server.request_count(&format!("/{SPU}")) >= 1,
+        "first artifact must have started before cancellation"
+    );
+    assert_eq!(
+        server.request_count(&format!("/{UADE}")),
+        0,
+        "subsequent artifact must never be requested after cancel flag flips"
+    );
+    // Every queue slot was released when `Acquisition` dropped.
+    assert_all_slots_free(&queue, &server, &spu);
 }

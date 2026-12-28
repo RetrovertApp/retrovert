@@ -536,7 +536,7 @@ fn a_fetch_takes_one_artifact_at_a_time_and_publishes_nothing() {
         );
     }
 
-    assert!(updater.generations().unwrap().is_empty());
+    assert_eq!(updater.generations().unwrap().len(), 0);
     assert_eq!(updater.next_completed(), None);
     assert_eq!(checked_plan(&updater).generation_id, fixture.generation_id);
 }
@@ -561,5 +561,97 @@ fn a_fetch_whose_bytes_miss_the_digest_is_refused_and_leaves_no_cache_entry() {
         !updater.evict_cached(&forged.sha256),
         "nothing complete was kept"
     );
-    assert!(updater.generations().unwrap().is_empty());
+    assert_eq!(updater.generations().unwrap().len(), 0);
+}
+
+/// A clock that signals once a check enters `network_time` and then waits for
+/// the test to release it, opening the window between `run_check` and
+/// `run_apply`.
+struct GateClock {
+    time: Timestamp,
+    gate: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl GateClock {
+    fn new(
+        time: Timestamp,
+    ) -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let clock = Arc::new(Self {
+            time,
+            gate: std::sync::Mutex::new(Some((entered_tx, release_rx))),
+        });
+        (clock, entered_rx, release_tx)
+    }
+}
+
+impl Clock for GateClock {
+    fn network_time(&self) -> Option<NetworkTime> {
+        if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(SETTLE);
+        }
+        Some(NetworkTime::new(self.time))
+    }
+}
+
+#[test]
+fn cancel_during_check_prevents_auto_apply_and_leaves_updater_usable() {
+    let fixture = Fixture::instant();
+    let (clock, entered, release) = GateClock::new(now());
+    let updater = fixture.updater_timed(true, clock);
+
+    assert!(updater.tick());
+    entered
+        .recv_timeout(SETTLE)
+        .expect("check entered network_time");
+    updater.cancel();
+    release.send(()).unwrap();
+    settle(&updater);
+
+    assert_eq!(
+        fixture.requests_for_artifacts(),
+        0,
+        "cancel during check must stop auto-apply before any transfer queues"
+    );
+    assert_eq!(updater.next_completed(), None);
+    assert_eq!(updater.generations().unwrap().len(), 0);
+
+    // A later check still clears the cancel flag and auto-applies normally.
+    assert!(updater.check_now(Priority::User));
+    settle(&updater);
+    assert_eq!(
+        updater.next_completed().expect("a generation").id(),
+        fixture.generation_id
+    );
+}
+
+#[test]
+fn drop_during_check_prevents_auto_apply() {
+    let fixture = Fixture::instant();
+    let (clock, entered, release) = GateClock::new(now());
+    let updater = fixture.updater_timed(true, clock);
+
+    assert!(updater.tick());
+    entered
+        .recv_timeout(SETTLE)
+        .expect("check entered network_time");
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = release.send(());
+    });
+    drop(updater);
+    releaser.join().unwrap();
+
+    assert_eq!(
+        fixture.requests_for_artifacts(),
+        0,
+        "drop during check must not start auto-apply"
+    );
 }

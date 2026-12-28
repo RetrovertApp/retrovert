@@ -122,6 +122,7 @@ struct Transfer {
     url: String,
     path: PathBuf,
     file_size: Option<u64>,
+    expected_body_bytes: Option<u64>,
     bytes_written: u64,
     resume_offset: u64,
     etag: String,
@@ -164,12 +165,13 @@ impl Download {
         agents: &Agents,
         path: PathBuf,
         url: &str,
+        expected_size: Option<u64>,
         allow_resume: bool,
     ) -> Result<Self> {
         if url.is_empty() {
             return Err(Error::EmptyUrl);
         }
-        let setup = prepare(agents, &path, url, allow_resume)?;
+        let setup = prepare(agents, &path, url, expected_size, allow_resume)?;
         Ok(Self::from_setup(
             agents.streaming_for(url).clone(),
             path,
@@ -183,6 +185,7 @@ impl Download {
             url: url.to_string(),
             path,
             file_size: None,
+            expected_body_bytes: None,
             bytes_written: 0,
             resume_offset: 0,
             etag: String::new(),
@@ -316,27 +319,58 @@ impl Download {
         };
         match read {
             Ok(0) => {
+                let total = xfer.resume_offset.saturating_add(xfer.bytes_written);
+                let truncated_file = xfer.file_size.is_some_and(|expected| total < expected);
+                let truncated_body = xfer
+                    .expected_body_bytes
+                    .is_some_and(|expected| xfer.bytes_written < expected);
+                if truncated_file || truncated_body {
+                    self.fail_transfer_preserving_partial(&mut xfer);
+                    return Chunk::Failed;
+                }
                 self.finalize_complete(&mut xfer);
                 Chunk::Idle
             }
             Ok(n) => {
+                let next_written = xfer.bytes_written.saturating_add(n as u64);
+                if xfer
+                    .expected_body_bytes
+                    .is_some_and(|expected| next_written > expected)
+                {
+                    discard(&mut xfer);
+                    self.fail(Failure::Transfer, false);
+                    return Chunk::Failed;
+                }
                 let write_failed = xfer
                     .file
                     .as_mut()
                     .is_some_and(|file| file.write_all(&buf[..n]).is_err());
                 if write_failed {
-                    xfer.file = None;
-                    self.fail(Failure::Transfer, false);
+                    let committed = xfer.resume_offset.saturating_add(xfer.bytes_written);
+                    // `write_all` may have appended part of the failing chunk;
+                    // roll back to the last committed offset before persisting
+                    // a sidecar so `plan_resume` sees an exact length match.
+                    let aligned = xfer.file.as_ref().is_some_and(|file| {
+                        file.set_len(committed).is_ok()
+                            || file.metadata().is_ok_and(|meta| meta.len() == committed)
+                    });
+                    if aligned {
+                        self.fail_transfer_preserving_partial(&mut xfer);
+                    } else {
+                        discard(&mut xfer);
+                        self.fail(Failure::Transfer, false);
+                    }
                     return Chunk::Failed;
                 }
-                xfer.bytes_written += n as u64;
-                self.progress_bytes
-                    .store(xfer.resume_offset + xfer.bytes_written, Ordering::SeqCst);
+                xfer.bytes_written = next_written;
+                self.progress_bytes.store(
+                    xfer.resume_offset.saturating_add(xfer.bytes_written),
+                    Ordering::SeqCst,
+                );
                 Chunk::Read(n)
             }
             Err(_) => {
-                xfer.file = None;
-                self.fail(Failure::Transfer, false);
+                self.fail_transfer_preserving_partial(&mut xfer);
                 Chunk::Failed
             }
         }
@@ -351,6 +385,12 @@ impl Download {
         self.failure.store(failure as u8, Ordering::SeqCst);
         self.no_retry.store(no_retry, Ordering::SeqCst);
         self.status.store(Status::Failed as u8, Ordering::SeqCst);
+    }
+
+    fn fail_transfer_preserving_partial(&self, xfer: &mut Transfer) {
+        xfer.file = None;
+        save_meta(xfer);
+        self.fail(Failure::Transfer, false);
     }
 
     /// Returns `false` after setting a terminal failed state.
@@ -370,6 +410,9 @@ impl Download {
 
         let status = response.status().as_u16();
         let content_type = header(&response, "content-type").unwrap_or_default();
+        let content_length =
+            header(&response, "content-length").and_then(|value| parse_u64_digits(value.trim()));
+        let content_range = header(&response, "content-range");
         let etag = header(&response, "etag").unwrap_or_default();
         if !etag.is_empty() {
             xfer.etag = etag;
@@ -390,6 +433,35 @@ impl Download {
             self.fail(Failure::HtmlPage, true);
             return false;
         }
+        if status == PARTIAL_CONTENT {
+            let Some(partial) = validate_partial_response(
+                xfer.resume_offset,
+                xfer.file_size,
+                content_range.as_deref(),
+                content_length,
+            ) else {
+                let failure = if xfer.resume_offset > 0 {
+                    Failure::ResumeRestart
+                } else {
+                    Failure::Transfer
+                };
+                discard(xfer);
+                self.fail(failure, false);
+                return false;
+            };
+            xfer.file_size = partial.file_size;
+            xfer.expected_body_bytes = Some(partial.body_bytes);
+            self.progress_total
+                .store(partial.file_size.unwrap_or(UNKNOWN_TOTAL), Ordering::SeqCst);
+        } else {
+            // Prefer GET's `Content-Length` over any earlier HEAD estimate so
+            // a stale HEAD length cannot reject or mis-size a valid 200 body.
+            if let Some(length) = content_length {
+                xfer.file_size = Some(length);
+                self.progress_total.store(length, Ordering::SeqCst);
+            }
+            xfer.expected_body_bytes = content_length;
+        }
 
         xfer.reader = Some(Box::new(response.into_body().into_reader()));
         xfer.started = true;
@@ -400,7 +472,7 @@ impl Download {
 
     fn finalize_complete(&self, xfer: &mut Transfer) {
         xfer.file = None;
-        let total = xfer.resume_offset + xfer.bytes_written;
+        let total = xfer.resume_offset.saturating_add(xfer.bytes_written);
         let _ = meta::write(
             &xfer.path,
             &Meta {
@@ -418,48 +490,63 @@ impl Download {
 /// Close and delete the partial file and its sidecar.
 fn discard(xfer: &mut Transfer) {
     xfer.file = None;
+    xfer.bytes_written = 0;
+    xfer.resume_offset = 0;
     let _ = fs::remove_file(&xfer.path);
     meta::delete(&xfer.path);
 }
 
 fn save_meta(xfer: &Transfer) {
-    // A body of unknown length cannot be validated on resume, so it gets no
-    // sidecar and restarts instead.
+    // A body of unknown length cannot be validated on resume, and writing a
+    // sidecar at or past `file_size` would make `cache::is_complete_at` treat
+    // an unvalidated failed transfer as a complete cache entry.
     let Some(file_size) = xfer.file_size else {
         return;
     };
     if xfer.bytes_written == 0 {
         return;
     }
+    let total = xfer.resume_offset.saturating_add(xfer.bytes_written);
+    if total >= file_size {
+        meta::delete(&xfer.path);
+        return;
+    }
     let _ = meta::write(
         &xfer.path,
         &Meta {
             file_size,
-            bytes_written: xfer.resume_offset + xfer.bytes_written,
+            bytes_written: total,
             etag: meta::pack_etag(&xfer.etag),
         },
     );
 }
 
 impl Drop for Download {
-    /// An in-flight transfer leaves a resumable sidecar; a failure that never
-    /// wrote a byte leaves nothing behind.
+    /// An in-flight download that wrote bytes leaves a resumable sidecar
+    /// (`Failure::Transfer` already persisted its sidecar on failure); a fresh
+    /// failure that never wrote a byte leaves nothing behind.
     fn drop(&mut self) {
         let status = self.status();
-        let xfer = self.lock();
+        let mut xfer = self.lock();
         if xfer.is_cached {
             return;
         }
         if status == Status::Downloading && xfer.bytes_written > 0 {
+            xfer.file = None;
             save_meta(&xfer);
-        } else if status == Status::Failed && xfer.bytes_written == 0 {
-            let _ = fs::remove_file(&xfer.path);
-            meta::delete(&xfer.path);
+        } else if status == Status::Failed && xfer.resume_offset == 0 && xfer.bytes_written == 0 {
+            discard(&mut xfer);
         }
     }
 }
 
-fn prepare(agents: &Agents, path: &Path, url: &str, allow_resume: bool) -> Result<Setup> {
+fn prepare(
+    agents: &Agents,
+    path: &Path,
+    url: &str,
+    expected_size: Option<u64>,
+    allow_resume: bool,
+) -> Result<Setup> {
     if let Some(cached) = open_cached(path) {
         return Ok(cached);
     }
@@ -470,7 +557,7 @@ fn prepare(agents: &Agents, path: &Path, url: &str, allow_resume: bool) -> Resul
         meta::delete(path);
         let _ = fs::remove_file(path);
     }
-    start_fresh(agents, path, url)
+    start_fresh(agents, path, url, expected_size)
 }
 
 fn open_cached(path: &Path) -> Option<Setup> {
@@ -488,8 +575,13 @@ fn open_resume(path: &Path) -> Option<Setup> {
     Some(Setup::Resume { file, resume })
 }
 
-fn start_fresh(agents: &Agents, path: &Path, url: &str) -> Result<Setup> {
-    let file_size = url_size(agents.short_for(url), url);
+fn start_fresh(
+    agents: &Agents,
+    path: &Path,
+    url: &str,
+    expected_size: Option<u64>,
+) -> Result<Setup> {
+    let file_size = url_size(agents.short_for(url), url).or(expected_size);
     check_disk_space(path, file_size)?;
     if let Some(parent) = path
         .parent()
@@ -555,6 +647,91 @@ fn resume_response_is_valid(resume_offset: u64, status: u16) -> bool {
     resume_offset == 0 || status == PARTIAL_CONTENT
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartialResponse {
+    body_bytes: u64,
+    file_size: Option<u64>,
+}
+
+fn parse_u64_digits(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// Parse an RFC 9110 satisfied byte `Content-Range` (`bytes start-end/total`
+/// or `bytes start-end/*`).
+fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let (unit, spec) = value.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total_str) = spec.split_once('/')?;
+    let (start_str, end_str) = range.split_once('-')?;
+    let start = parse_u64_digits(start_str)?;
+    let end = parse_u64_digits(end_str)?;
+    if start > end || (end - start).checked_add(1).is_none() {
+        return None;
+    }
+    let total = if total_str == "*" {
+        None
+    } else {
+        let total = parse_u64_digits(total_str)?;
+        if end >= total {
+            return None;
+        }
+        Some(total)
+    };
+    Some(ContentRange { start, end, total })
+}
+
+/// Validate a 206 response's `Content-Range` (and optional `Content-Length`)
+/// against `resume_offset` and any previously known file size.
+fn validate_partial_response(
+    resume_offset: u64,
+    existing_file_size: Option<u64>,
+    content_range: Option<&str>,
+    content_length: Option<u64>,
+) -> Option<PartialResponse> {
+    let range = parse_content_range(content_range?)?;
+    if range.start != resume_offset {
+        return None;
+    }
+    let body_bytes = (range.end - range.start).checked_add(1)?;
+    if content_length.is_some_and(|len| len != body_bytes) {
+        return None;
+    }
+    let file_size = match range.total {
+        Some(total) => {
+            if resume_offset > 0 && existing_file_size.is_some_and(|known| total != known) {
+                return None;
+            }
+            Some(total)
+        }
+        None => {
+            if resume_offset > 0 {
+                if existing_file_size.is_some_and(|known| range.end >= known) {
+                    return None;
+                }
+                existing_file_size
+            } else {
+                existing_file_size.filter(|&known| range.end < known)
+            }
+        }
+    };
+    Some(PartialResponse {
+        body_bytes,
+        file_size,
+    })
+}
+
 /// `text/html` for a non-HTML URL is a likely error page.
 fn is_content_type_mismatch(content_type: &str, url: &str) -> bool {
     if !content_type
@@ -579,6 +756,18 @@ fn url_has_extension(url: &str, ext: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn drain_download(download: &Download) -> (Vec<u8>, Chunk) {
+    let mut buf = [0u8; 64];
+    let mut bytes = Vec::new();
+    loop {
+        match download.read_chunk(&mut buf) {
+            Chunk::Read(n) => bytes.extend_from_slice(&buf[..n]),
+            terminal => return (bytes, terminal),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -599,6 +788,7 @@ mod tests {
             url: "https://example.invalid/a".to_string(),
             path,
             file_size,
+            expected_body_bytes: None,
             bytes_written,
             resume_offset: 0,
             etag: String::new(),
@@ -724,7 +914,8 @@ mod tests {
         write_partial(&path, b"cached bytes", 12, "\"v1\"");
 
         let agents = Agents::new();
-        let download = Download::start(&agents, path, "https://example.invalid/a", true).unwrap();
+        let download =
+            Download::start(&agents, path, "https://example.invalid/a", None, true).unwrap();
         assert_eq!(download.status(), Status::Complete);
 
         let snapshot = download.progress();
@@ -744,8 +935,14 @@ mod tests {
         write_partial(&path, b"twelve bytes", 1000, "\"v1\"");
 
         let agents = Agents::new();
-        let download =
-            Download::start(&agents, path.clone(), "https://example.invalid/a", true).unwrap();
+        let download = Download::start(
+            &agents,
+            path.clone(),
+            "https://example.invalid/a",
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(download.status(), Status::Pending);
 
         let snapshot = download.progress();
@@ -763,9 +960,489 @@ mod tests {
     fn an_empty_url_is_refused() {
         let agents = Agents::new();
         let dir = tempfile::tempdir().unwrap();
-        let error = Download::start(&agents, dir.path().join("a"), "", true)
+        let error = Download::start(&agents, dir.path().join("a"), "", None, true)
             .err()
             .unwrap();
         assert!(matches!(error, Error::EmptyUrl));
+    }
+
+    /// Spawn a tiny scripted HTTP server that answers each accepted connection
+    /// with the next raw response in `responses`.
+    fn scripted_server(responses: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/artifact", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = super::super::tests::read_http_request(&stream);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn content_range_parser_validates_syntax_and_bounds() {
+        assert_eq!(
+            parse_content_range("bytes 0-9/10"),
+            Some(ContentRange {
+                start: 0,
+                end: 9,
+                total: Some(10),
+            })
+        );
+        assert_eq!(
+            parse_content_range("BYTES 10-99/*"),
+            Some(ContentRange {
+                start: 10,
+                end: 99,
+                total: None,
+            })
+        );
+
+        for invalid in [
+            "",
+            "items 0-9/10",
+            "bytes */100",
+            "bytes 20-10/100",
+            "bytes 10-100/100",
+            "bytes +10-19/100",
+            "bytes 10-19/100 extra",
+            "bytes 0-18446744073709551615/*",
+        ] {
+            assert_eq!(parse_content_range(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn partial_response_validation_handles_known_and_unknown_totals() {
+        // Resumed transfer with known file size 100.
+        assert_eq!(
+            validate_partial_response(40, Some(100), Some("bytes 40-99/100"), Some(60)),
+            Some(PartialResponse {
+                body_bytes: 60,
+                file_size: Some(100),
+            })
+        );
+        assert_eq!(
+            validate_partial_response(40, Some(100), Some("bytes 40-79/100"), None),
+            Some(PartialResponse {
+                body_bytes: 40,
+                file_size: Some(100),
+            })
+        );
+        assert_eq!(
+            validate_partial_response(40, Some(100), Some("bytes 40-99/*"), Some(60)),
+            Some(PartialResponse {
+                body_bytes: 60,
+                file_size: Some(100),
+            })
+        );
+        // Rejects wrong start, mismatched total, unknown total overflowing known
+        // size, mismatched Content-Length, or missing Content-Range.
+        assert_eq!(
+            validate_partial_response(40, Some(100), Some("bytes 0-99/100"), Some(100)),
+            None
+        );
+        assert_eq!(
+            validate_partial_response(40, Some(100), Some("bytes 40-119/120"), Some(80)),
+            None
+        );
+        assert_eq!(
+            validate_partial_response(40, Some(100), Some("bytes 40-100/*"), Some(61)),
+            None
+        );
+        assert_eq!(
+            validate_partial_response(40, Some(100), Some("bytes 40-99/100"), Some(50)),
+            None
+        );
+        assert_eq!(
+            validate_partial_response(40, Some(100), None, Some(60)),
+            None
+        );
+
+        // Fresh 206 overrides stale HEAD estimate with authoritative range total,
+        // or clears a contradicted HEAD estimate when total is `*`.
+        assert_eq!(
+            validate_partial_response(0, Some(80), Some("bytes 0-99/100"), Some(100)),
+            Some(PartialResponse {
+                body_bytes: 100,
+                file_size: Some(100),
+            })
+        );
+        assert_eq!(
+            validate_partial_response(0, Some(80), Some("bytes 0-99/*"), Some(100)),
+            Some(PartialResponse {
+                body_bytes: 100,
+                file_size: None,
+            })
+        );
+        assert_eq!(
+            validate_partial_response(0, None, Some("bytes 1-99/100"), Some(99)),
+            None
+        );
+    }
+
+    #[test]
+    fn resume_rejects_bad_content_range_and_discards_partial() {
+        for bad_headers in [
+            // Missing Content-Range altogether.
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            // Wrong start offset (0 instead of 10).
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-19/20\r\nContent-Length: 20\r\nConnection: close\r\n\r\n01234567890123456789",
+            // Mismatched total length (30 instead of 20).
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-29/30\r\nContent-Length: 20\r\nConnection: close\r\n\r\n01234567890123456789",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("artifact");
+            write_partial(&path, b"0123456789", 20, "\"v1\"");
+
+            let (url, server) = scripted_server(vec![bad_headers.as_bytes().to_vec()]);
+            let agents = Agents::new();
+            let download = Download::start(&agents, path.clone(), &url, None, true).unwrap();
+            let (_, terminal) = drain_download(&download);
+
+            assert_eq!(terminal, Chunk::Failed);
+            let snapshot = download.progress();
+            assert_eq!(snapshot.status, Status::Failed);
+            assert_eq!(snapshot.failure, Some(Failure::ResumeRestart));
+            drop(download);
+
+            assert!(!path.exists(), "partial file must be discarded");
+            assert!(meta::read(&path).is_none(), "sidecar must be discarded");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn resume_accepts_206_with_unknown_total_content_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        write_partial(&path, b"0123456789", 20, "\"v1\"");
+
+        let response = b"HTTP/1.1 206 Partial Content\r\n\
+            Content-Range: bytes 10-19/*\r\n\
+            Content-Length: 10\r\n\
+            Connection: close\r\n\r\n\
+            abcdefghij"
+            .to_vec();
+        let (url, server) = scripted_server(vec![response]);
+
+        let agents = Agents::new();
+        let download = Download::start(&agents, path.clone(), &url, None, true).unwrap();
+        let (bytes, terminal) = drain_download(&download);
+
+        assert_eq!(terminal, Chunk::Idle);
+        assert_eq!(bytes, b"abcdefghij");
+        assert_eq!(download.status(), Status::Complete);
+        assert_eq!(fs::read(&path).unwrap(), b"0123456789abcdefghij");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn truncated_eof_fails_as_transfer_and_persists_meta_for_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+
+        // 1) HEAD reports 20 bytes.
+        // 2) First GET is close-delimited (no Content-Length) and sends only 8 bytes before EOF.
+        // 3) Resumed GET sends the remaining 12 bytes with a valid 206 Content-Range.
+        let responses = vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n01234567".to_vec(),
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-19/20\r\nContent-Length: 12\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n89abcdefghij"
+                .to_vec(),
+        ];
+        let (url, server) = scripted_server(responses);
+        let agents = Agents::new();
+
+        let first = Download::start(&agents, path.clone(), &url, None, true).unwrap();
+        let (bytes, terminal) = drain_download(&first);
+        assert_eq!(bytes, b"01234567");
+        assert_eq!(terminal, Chunk::Failed);
+        let snapshot = first.progress();
+        assert_eq!(snapshot.status, Status::Failed);
+        assert_eq!(snapshot.failure, Some(Failure::Transfer));
+        drop(first);
+
+        let saved = meta::read(&path).expect("truncated EOF must persist .meta");
+        assert_eq!(saved.file_size, 20);
+        assert_eq!(saved.bytes_written, 8);
+        assert_eq!(fs::read(&path).unwrap(), b"01234567");
+
+        let resumed = Download::start(&agents, path.clone(), &url, None, true).unwrap();
+        assert_eq!(resumed.progress().downloaded, 8);
+        let (rest, terminal) = drain_download(&resumed);
+        assert_eq!(rest, b"89abcdefghij");
+        assert_eq!(terminal, Chunk::Idle);
+        assert_eq!(resumed.status(), Status::Complete);
+        assert_eq!(fs::read(&path).unwrap(), b"0123456789abcdefghij");
+        server.join().unwrap();
+    }
+
+    struct FailAfter {
+        payload: &'static [u8],
+        sent: bool,
+    }
+
+    impl Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.sent {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "peer reset",
+                ))
+            } else {
+                self.sent = true;
+                let n = self.payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.payload[..n]);
+                Ok(n)
+            }
+        }
+    }
+
+    fn downloading_with_reader(
+        path: PathBuf,
+        setup: Setup,
+        reader: impl Read + Send + 'static,
+    ) -> Download {
+        let agents = Agents::new();
+        let download = Download::from_setup(
+            agents.streaming_for("http://example.invalid/a").clone(),
+            path,
+            "http://example.invalid/a",
+            setup,
+        );
+        {
+            let mut xfer = download.lock();
+            xfer.started = true;
+            xfer.reader = Some(Box::new(reader));
+        }
+        download
+            .status
+            .store(Status::Downloading as u8, Ordering::SeqCst);
+        download
+    }
+
+    fn fresh_downloading(
+        path: &Path,
+        file_size: Option<u64>,
+        reader: impl Read + Send + 'static,
+    ) -> Download {
+        downloading_with_reader(
+            path.to_path_buf(),
+            Setup::Fresh {
+                file: File::create(path).unwrap(),
+                file_size,
+            },
+            reader,
+        )
+    }
+
+    #[test]
+    fn read_error_mid_transfer_persists_meta_and_survives_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        let download = fresh_downloading(
+            &path,
+            Some(20),
+            FailAfter {
+                payload: b"0123456789",
+                sent: false,
+            },
+        );
+        {
+            let mut xfer = download.lock();
+            xfer.etag = "\"v1\"".to_string();
+            xfer.expected_body_bytes = Some(20);
+        }
+
+        let (bytes, terminal) = drain_download(&download);
+        assert_eq!(bytes, b"0123456789");
+        assert_eq!(terminal, Chunk::Failed);
+        assert_eq!(download.progress().status, Status::Failed);
+        assert_eq!(download.progress().failure, Some(Failure::Transfer));
+        drop(download);
+
+        let saved = meta::read(&path).expect("sidecar must survive drop on Failure::Transfer");
+        assert_eq!(saved.file_size, 20);
+        assert_eq!(saved.bytes_written, 10);
+        assert_eq!(fs::read(&path).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn read_error_at_full_file_size_does_not_mark_cache_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        // Seed an earlier partial sidecar to verify failure at full length
+        // clears it rather than writing `bytes_written == file_size`.
+        write_partial(&path, b"0123456789", 20, "\"v1\"");
+        let file = OpenOptions::new().append(true).open(&path).unwrap();
+
+        let download = downloading_with_reader(
+            path.clone(),
+            Setup::Resume {
+                file,
+                resume: Resume {
+                    offset: 10,
+                    file_size: 20,
+                    etag: "\"v1\"".to_string(),
+                },
+            },
+            FailAfter {
+                payload: b"abcdefghij",
+                sent: false,
+            },
+        );
+
+        let (bytes, terminal) = drain_download(&download);
+        assert_eq!(bytes, b"abcdefghij");
+        assert_eq!(terminal, Chunk::Failed);
+        assert_eq!(download.progress().status, Status::Failed);
+        assert_eq!(download.progress().failure, Some(Failure::Transfer));
+        drop(download);
+
+        assert!(
+            !cache::is_complete_at(&path),
+            "failed transfer at full length must not appear complete in cache"
+        );
+        assert!(meta::read(&path).is_none());
+
+        // Retry must miss the cache and start a fresh transfer instead of
+        // serving unvalidated bytes as Complete.
+        let retry_head =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n".to_vec();
+        let (url, server) = scripted_server(vec![retry_head]);
+        let agents = Agents::new();
+        let retry = Download::start(&agents, path, &url, Some(20), true).unwrap();
+        assert_eq!(retry.status(), Status::Pending);
+        assert_eq!(retry.progress().downloaded, 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn write_error_after_committed_chunk_persists_resumable_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        let download = fresh_downloading(
+            &path,
+            Some(20),
+            std::io::Cursor::new(b"0123456789abcdefghij"),
+        );
+        download.lock().etag = "\"v1\"".to_string();
+
+        // Commit the first 8 bytes.
+        let mut buf = [0u8; 8];
+        assert_eq!(download.read_chunk(&mut buf), Chunk::Read(8));
+        assert_eq!(&buf, b"01234567");
+
+        // Replace `xfer.file` with a read-only handle so the next write fails.
+        download.lock().file = Some(File::open(&path).unwrap());
+        assert_eq!(download.read_chunk(&mut buf), Chunk::Failed);
+        assert_eq!(download.progress().status, Status::Failed);
+        assert_eq!(download.progress().failure, Some(Failure::Transfer));
+        drop(download);
+
+        let resume = plan_resume(&path).expect("write error must leave a resumable sidecar");
+        assert_eq!(resume.offset, 8);
+        assert_eq!(resume.file_size, 20);
+        assert_eq!(fs::read(&path).unwrap(), b"01234567");
+    }
+
+    #[test]
+    fn write_error_with_unrecoverable_short_write_discards_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        let download = fresh_downloading(
+            &path,
+            Some(20),
+            std::io::Cursor::new(b"0123456789abcdefghij"),
+        );
+
+        let mut buf = [0u8; 8];
+        assert_eq!(download.read_chunk(&mut buf), Chunk::Read(8));
+
+        // Append extra uncommitted bytes and swap to a read-only handle so
+        // `set_len(8)` fails and the on-disk length disagrees with `committed`.
+        {
+            let mut extra = OpenOptions::new().append(true).open(&path).unwrap();
+            extra.write_all(b"xyz").unwrap();
+        }
+        download.lock().file = Some(File::open(&path).unwrap());
+
+        assert_eq!(download.read_chunk(&mut buf), Chunk::Failed);
+        assert_eq!(download.progress().failure, Some(Failure::Transfer));
+        drop(download);
+
+        assert!(!path.exists(), "inconsistent partial must be discarded");
+        assert!(meta::read(&path).is_none());
+    }
+
+    #[test]
+    fn resumed_transfer_connect_failure_preserves_existing_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        write_partial(&path, b"twelve bytes", 100, "\"v1\"");
+
+        // Bind and immediately drop a loopback port so connection fails fast.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let agents = Agents::new();
+        let download = Download::start(
+            &agents,
+            path.clone(),
+            &format!("http://127.0.0.1:{closed_port}/artifact"),
+            None,
+            true,
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 32];
+        assert_eq!(download.read_chunk(&mut buf), Chunk::Failed);
+        assert_eq!(download.progress().failure, Some(Failure::Transfer));
+        drop(download);
+
+        assert_eq!(fs::read(&path).unwrap(), b"twelve bytes");
+        let saved = meta::read(&path).expect("existing partial sidecar must survive connect error");
+        assert_eq!(saved.file_size, 100);
+        assert_eq!(saved.bytes_written, 12);
+    }
+
+    #[test]
+    fn fresh_http_200_prefers_get_content_length_over_stale_head() {
+        for (head_len, get_body) in [(80usize, vec![b'a'; 100]), (100usize, vec![b'b'; 80])] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("artifact");
+
+            let head_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {head_len}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            let mut get_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                get_body.len()
+            )
+            .into_bytes();
+            get_resp.extend_from_slice(&get_body);
+
+            let (url, server) = scripted_server(vec![head_resp, get_resp]);
+            let agents = Agents::new();
+            let download = Download::start(&agents, path.clone(), &url, None, false).unwrap();
+            assert_eq!(download.progress().total, Some(head_len as u64));
+
+            let (bytes, terminal) = drain_download(&download);
+            assert_eq!(terminal, Chunk::Idle);
+            assert_eq!(bytes, get_body);
+            let snapshot = download.progress();
+            assert_eq!(snapshot.status, Status::Complete);
+            assert_eq!(snapshot.total, Some(get_body.len() as u64));
+            assert_eq!(fs::read(&path).unwrap(), get_body);
+            server.join().unwrap();
+        }
     }
 }
