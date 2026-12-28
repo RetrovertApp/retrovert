@@ -20,8 +20,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      # ui-quickshell is being retired.
-      - run: cargo clippy --workspace --exclude retrovert-ui-bridge --exclude retrovert-gui --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     strategy:
@@ -34,5 +33,4 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # ui-quickshell is being retired.
-      - run: cargo test --workspace --exclude retrovert-ui-bridge --exclude retrovert-gui --all-features --locked
+      - run: cargo test --workspace --all-features --locked
