@@ -42,21 +42,22 @@ pub(crate) fn check_name(name: &str) -> Result<(), String> {
 /// strictly of normal segments. Returns `Ok(None)` for a bare `.` directory
 /// entry, which refers to the staging root itself.
 fn sanitize_entry_path(path: &Path, is_dir: bool) -> Result<Option<PathBuf>, String> {
+    // Check raw path bytes before `Path::components()` runs: on Windows,
+    // `components()` treats `\` as a separator and splits `a\b` into normal
+    // segments, hiding backslashes from a per-component check.
+    if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\\' | b':' | 0))
+    {
+        return Err(format!("unsafe archive entry path: {}", path.display()));
+    }
+
     let mut clean = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(part) => {
-                // Reject path separators, Windows drive/ADS colons, and NULs
-                // inside any segment so joining onto staging can never escape.
-                if part
-                    .as_encoded_bytes()
-                    .iter()
-                    .any(|&b| matches!(b, b'\\' | b':' | 0))
-                {
-                    return Err(format!("unsafe archive entry path: {}", path.display()));
-                }
-                clean.push(part);
-            }
+            Component::Normal(part) => clean.push(part),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!("unsafe archive entry path: {}", path.display()));
@@ -575,30 +576,37 @@ mod tests {
             Some(PathBuf::from("sub").join("file.bin"))
         );
 
-        // Also test extraction end-to-end with a raw tar entry containing `../`.
+        // Also test extraction end-to-end with raw tar entries containing `../` and `\`.
         let dir = tempfile::tempdir().unwrap();
         let generation_dir = dir.path().join("generation");
         fs::create_dir_all(&generation_dir).unwrap();
-        let mut raw_tar = vec![0u8; 512 * 4];
-        let name = b"../escape.so";
-        raw_tar[..name.len()].copy_from_slice(name);
-        raw_tar[100..107].copy_from_slice(b"0000644");
-        raw_tar[124..135].copy_from_slice(b"00000000004");
-        raw_tar[156] = b'0';
-        raw_tar[148..156].fill(b' ');
-        let cksum: u32 = raw_tar[..512].iter().map(|&b| u32::from(b)).sum();
-        let cksum_str = format!("{cksum:06o}\0 ");
-        raw_tar[148..156].copy_from_slice(cksum_str.as_bytes());
-        raw_tar[512..516].copy_from_slice(b"evil");
-        let archive = zstd::stream::encode_all(raw_tar.as_slice(), 0).unwrap();
-        fs::write(generation_dir.join("spu.tar.zst"), archive).unwrap();
-
         let store = PayloadStore::new(dir.path().join("payloads"));
-        let refused = store.ensure("gen-a", &generation_dir, &[installed("spu", "spu.tar.zst")]);
-        assert!(refused.is_err(), "traversal entry must be refused");
-        assert!(!dir.path().join("escape.so").exists());
-        assert!(!store.dir_of("gen-a").exists());
-        assert!(!store.root.join(format!("{STAGING_PREFIX}gen-a")).exists());
+
+        for name in [b"../escape.so".as_slice(), b"a\\b".as_slice()] {
+            let mut raw_tar = vec![0u8; 512 * 4];
+            raw_tar[..name.len()].copy_from_slice(name);
+            raw_tar[100..107].copy_from_slice(b"0000644");
+            raw_tar[124..135].copy_from_slice(b"00000000004");
+            raw_tar[156] = b'0';
+            raw_tar[148..156].fill(b' ');
+            let cksum: u32 = raw_tar[..512].iter().map(|&b| u32::from(b)).sum();
+            let cksum_str = format!("{cksum:06o}\0 ");
+            raw_tar[148..156].copy_from_slice(cksum_str.as_bytes());
+            raw_tar[512..516].copy_from_slice(b"evil");
+            let archive = zstd::stream::encode_all(raw_tar.as_slice(), 0).unwrap();
+            fs::write(generation_dir.join("spu.tar.zst"), archive).unwrap();
+
+            let err = store
+                .ensure("gen-a", &generation_dir, &[installed("spu", "spu.tar.zst")])
+                .expect_err("unsafe entry path must be refused");
+            assert!(
+                err.contains("unsafe archive entry path"),
+                "unexpected error for {name:?}: {err}"
+            );
+            assert!(!dir.path().join("escape.so").exists());
+            assert!(!store.dir_of("gen-a").exists());
+            assert!(!store.root.join(format!("{STAGING_PREFIX}gen-a")).exists());
+        }
     }
 
     #[test]
