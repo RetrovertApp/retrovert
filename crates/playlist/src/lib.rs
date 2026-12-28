@@ -354,10 +354,14 @@ impl<P> Engine<P> {
             return false;
         };
         if let Some(cursor) = self.cursor.as_mut() {
-            if cursor.playlist == playlist && cursor.current == Some(item) {
-                cursor.position = item_index;
-                cursor.failures = 0;
-                cursor.current_removed = true;
+            if cursor.playlist == playlist {
+                if cursor.current == Some(item) {
+                    cursor.position = item_index;
+                    cursor.failures = 0;
+                    cursor.current_removed = true;
+                } else if item_index < cursor.position {
+                    cursor.position -= 1;
+                }
             }
         }
         self.playlists[playlist_index].items.remove(item_index);
@@ -396,6 +400,23 @@ impl<P> Engine<P> {
         }
         let moved = self.playlists[playlist_index].items.remove(from);
         self.playlists[playlist_index].items.insert(adjusted, moved);
+        if let Some(cursor) = self.cursor.as_mut() {
+            if cursor.playlist == playlist {
+                if cursor.current_removed {
+                    if from < cursor.position && cursor.position <= adjusted {
+                        cursor.position -= 1;
+                    } else if adjusted < cursor.position && cursor.position <= from {
+                        cursor.position += 1;
+                    }
+                } else if cursor.position == from {
+                    cursor.position = adjusted;
+                } else if from < cursor.position && cursor.position <= adjusted {
+                    cursor.position -= 1;
+                } else if adjusted <= cursor.position && cursor.position < from {
+                    cursor.position += 1;
+                }
+            }
+        }
         self.playlists[playlist_index].touch_structure();
         self.touch();
         true
@@ -427,7 +448,6 @@ impl<P> Engine<P> {
     }
 
     pub fn start(&mut self, playlist: PlaylistId, from: Option<ItemId>) -> bool {
-        self.stop();
         let Some(stored) = self.playlist(playlist) else {
             return false;
         };
@@ -443,6 +463,9 @@ impl<P> Engine<P> {
             }
             None => 0,
         };
+        if self.playing_playlist() != Some(playlist) {
+            self.stop();
+        }
         self.mode = Mode::Sequential;
         self.cursor = Some(Cursor {
             playlist,
@@ -611,7 +634,9 @@ impl<P> Engine<P> {
             .current
             .and_then(|current| playlist.item_index(current))
             .unwrap_or(cursor.position);
-        position.checked_sub(1)
+        position
+            .checked_sub(1)
+            .filter(|&previous| previous < playlist.items.len())
     }
 
     fn playlist_index(&self, id: PlaylistId) -> Option<usize> {
@@ -990,6 +1015,144 @@ mod tests {
         assert!(engine.start(named, None));
         engine.stop();
         assert!(engine.playlist(named).is_some());
+    }
+
+    #[test]
+    fn removing_items_after_current_removal_keeps_previous_in_bounds() {
+        let mut engine = Engine::new();
+        let id = playlist(&mut engine, Some("oob"));
+        let first = append(&mut engine, id, "a");
+        let second = append(&mut engine, id, "b");
+        let third = append(&mut engine, id, "c");
+
+        assert!(engine.start(id, Some(third)));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("c"));
+        assert!(engine.remove_item(id, third));
+        assert!(engine.remove_item(id, second));
+        engine.previous();
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("a"));
+
+        assert!(engine.remove_item(id, first));
+        engine.previous();
+        assert!(engine.poll().is_none());
+    }
+
+    #[test]
+    fn pending_start_and_removed_cursor_track_removes_and_moves() {
+        let mut engine = Engine::new();
+
+        let pending = playlist(&mut engine, Some("pending"));
+        let a = append(&mut engine, pending, "a");
+        append(&mut engine, pending, "b");
+        let c = append(&mut engine, pending, "c");
+        assert!(engine.start(pending, Some(c)));
+        assert!(engine.remove_item(pending, a));
+        assert!(engine.move_item(pending, c, None));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("c"));
+
+        let move_to_front = playlist(&mut engine, Some("gap-front"));
+        append(&mut engine, move_to_front, "a");
+        let b = append(&mut engine, move_to_front, "b");
+        let c = append(&mut engine, move_to_front, "c");
+        assert!(engine.start(move_to_front, Some(b)));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
+        assert!(engine.remove_item(move_to_front, b));
+        assert!(engine.move_item(move_to_front, c, None));
+        engine.on_finished();
+        assert!(engine.poll().is_none());
+
+        let move_successor = playlist(&mut engine, Some("gap-successor"));
+        append(&mut engine, move_successor, "a");
+        let b = append(&mut engine, move_successor, "b");
+        let c = append(&mut engine, move_successor, "c");
+        let d = append(&mut engine, move_successor, "d");
+        assert!(engine.start(move_successor, Some(b)));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
+        assert!(engine.remove_item(move_successor, b));
+        assert!(engine.move_item(move_successor, c, Some(d)));
+        engine.on_finished();
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("d"));
+
+        let move_into_gap = playlist(&mut engine, Some("gap-insert"));
+        let a = append(&mut engine, move_into_gap, "a");
+        let b = append(&mut engine, move_into_gap, "b");
+        append(&mut engine, move_into_gap, "c");
+        let d = append(&mut engine, move_into_gap, "d");
+        assert!(engine.start(move_into_gap, Some(b)));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
+        assert!(engine.remove_item(move_into_gap, b));
+        assert!(engine.move_item(move_into_gap, d, Some(a)));
+        engine.on_finished();
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("d"));
+
+        let move_past_gap = playlist(&mut engine, Some("gap-cross"));
+        let a = append(&mut engine, move_past_gap, "a");
+        let b = append(&mut engine, move_past_gap, "b");
+        append(&mut engine, move_past_gap, "c");
+        let d = append(&mut engine, move_past_gap, "d");
+        assert!(engine.start(move_past_gap, Some(b)));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
+        assert!(engine.remove_item(move_past_gap, b));
+        assert!(engine.move_item(move_past_gap, a, Some(d)));
+        engine.on_finished();
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("c"));
+
+        let move_before_gap = playlist(&mut engine, Some("gap-before-tie"));
+        let a = append(&mut engine, move_before_gap, "a");
+        let x = append(&mut engine, move_before_gap, "x");
+        let b = append(&mut engine, move_before_gap, "b");
+        append(&mut engine, move_before_gap, "c");
+        assert!(engine.start(move_before_gap, Some(b)));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
+        assert!(engine.remove_item(move_before_gap, b));
+        assert!(engine.move_item(move_before_gap, a, Some(x)));
+        engine.on_finished();
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("c"));
+
+        let move_at_end = playlist(&mut engine, Some("gap-end"));
+        let a = append(&mut engine, move_at_end, "a");
+        let b = append(&mut engine, move_at_end, "b");
+        let c = append(&mut engine, move_at_end, "c");
+        assert!(engine.start(move_at_end, Some(c)));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("c"));
+        assert!(engine.remove_item(move_at_end, c));
+        assert!(engine.move_item(move_at_end, a, Some(b)));
+        engine.previous();
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("a"));
+        engine.on_finished();
+        assert!(engine.poll().is_none());
+    }
+
+    #[test]
+    fn restarting_or_invalid_start_preserves_active_anonymous_playlist() {
+        let mut engine = Engine::new();
+        let anonymous = playlist(&mut engine, None);
+        let first = append(&mut engine, anonymous, "a");
+        let second = append(&mut engine, anonymous, "b");
+        let empty = playlist(&mut engine, Some("empty"));
+        let other = playlist(&mut engine, Some("other"));
+        let other_item = append(&mut engine, other, "x");
+
+        assert!(engine.start(anonymous, Some(first)));
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("a"));
+        engine.set_mode(Mode::Loop);
+
+        assert!(!engine.start(PlaylistId::from_raw(999), None));
+        assert!(!engine.start(empty, None));
+        assert!(!engine.start(anonymous, Some(other_item)));
+        assert_eq!(engine.playing_playlist(), Some(anonymous));
+        assert_eq!(engine.current_item_id(), Some(first));
+        assert_eq!(engine.mode(), Mode::Loop);
+        assert!(engine.playlist(anonymous).is_some());
+
+        assert!(engine.start(anonymous, Some(second)));
+        assert!(engine.playlist(anonymous).is_some());
+        assert_eq!(engine.mode(), Mode::Sequential);
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("b"));
+
+        assert!(engine.start(other, Some(other_item)));
+        assert!(engine.playlist(anonymous).is_none());
+        assert_eq!(polled_identity(&mut engine).as_deref(), Some("x"));
     }
 
     #[test]
