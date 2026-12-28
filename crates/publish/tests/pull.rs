@@ -11,11 +11,14 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{
-    fetch_manifest, manifest_bytes, now, online_only_workspace, read, refresh_with_sigstore_tuf,
-    seeded_workspace, serve_channel, serve_dirs, write_manifest,
+    CHANNEL, FakeHost, fetch_manifest, manifest_bytes, metadata_tag, now, online_only_workspace,
+    read, refresh_with_sigstore_tuf, seeded_workspace, serve_channel, serve_dirs, write_manifest,
 };
 use jiff::{Span, Timestamp, ToSpan, tz::TimeZone};
-use retrovert_publish::{Error, Workspace, publish, pull, resign};
+use retrovert_publish::{
+    Error, PullOptions, ReleaseHost, VersionFloor, Workspace, publish, pull, pull_with_options,
+    resign,
+};
 use retrovert_tuf::RoleName;
 use tempfile::TempDir;
 
@@ -290,4 +293,250 @@ fn a_pulled_generation_survives_the_resign_that_follows_it() {
         .unwrap();
     }
     assert_eq!(fetch_manifest(&mut updater, when), manifest_bytes("rev-1"));
+}
+
+#[test]
+fn a_pull_refuses_a_channel_rolled_back_below_the_version_floor() {
+    let (_dir, published, _job_dir, job) = channel_and_job("rev-1");
+    let server = serve_channel(&published);
+
+    // Channel currently serves v2 for targets/snapshot/timestamp.
+    let floor = VersionFloor {
+        targets: 2,
+        snapshot: 2,
+        timestamp: 3,
+    };
+    let err = pull_with_options(
+        &job,
+        server.base_url(),
+        now(),
+        PullOptions {
+            floor: Some(floor),
+            recover: None,
+        },
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            Error::VersionRollback {
+                role: RoleName::Timestamp,
+                version: 2,
+                floor: 3
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        metadata_names(&job),
+        ["root.json"],
+        "a rolled-back chain must not be written to the workspace"
+    );
+}
+
+fn staged_timestamp_channel(
+    published: &Workspace,
+    staged_bytes: &[u8],
+) -> (TempDir, common::TestServer, FakeHost) {
+    let staged_dir = TempDir::new().unwrap();
+    common::copy_dir(&published.channel().metadata_dir(), staged_dir.path());
+    std::fs::remove_file(staged_dir.path().join("timestamp.json")).unwrap();
+    std::fs::write(
+        staged_dir.path().join("timestamp.json.incoming"),
+        staged_bytes,
+    )
+    .unwrap();
+
+    let server = serve_dirs(vec![staged_dir.path().to_path_buf()], BTreeMap::new());
+    let host = FakeHost::default();
+    let tag = metadata_tag();
+    host.ensure_release(&tag, true).unwrap();
+    host.put_asset(&tag, "timestamp.json.incoming", staged_bytes)
+        .unwrap();
+    (staged_dir, server, host)
+}
+
+#[test]
+fn a_pull_recovers_and_promotes_a_verified_staged_timestamp_when_canonical_is_missing() {
+    let (_dir, published, _job_dir, job) = channel_and_job("rev-1");
+
+    let staged_bytes = read(&published, "timestamp.json");
+    let (_staged_dir, server, host) = staged_timestamp_channel(&published, &staged_bytes);
+    let tag = metadata_tag();
+
+    // Without recovery, pull fails because timestamp.json is 404.
+    pull(&job, server.base_url(), now()).expect_err("missing timestamp fails without recovery");
+
+    // With recovery, pull verifies timestamp.json.incoming, promotes it on the
+    // host, and writes canonical timestamp.json into the workspace.
+    let report = pull_with_options(
+        &job,
+        server.base_url(),
+        now(),
+        PullOptions {
+            floor: Some(VersionFloor {
+                targets: 2,
+                snapshot: 2,
+                timestamp: 2,
+            }),
+            recover: Some((&host, CHANNEL)),
+        },
+    )
+    .unwrap();
+
+    assert!(report.recovered);
+    assert_eq!(host.assets(&tag), ["timestamp.json"]);
+    assert_eq!(read(&job, "timestamp.json"), staged_bytes);
+}
+
+#[test]
+fn a_pull_refuses_to_promote_a_tampered_or_rolled_back_staged_timestamp() {
+    let (_dir, published, _job_dir, job) = channel_and_job("rev-1");
+    let valid_ts = read(&published, "timestamp.json");
+
+    // Case 1: tampered signature on timestamp.json.incoming.
+    let mut tampered = valid_ts.clone();
+    let flip = tampered.windows(5).position(|w| w == b"\"sig\"").unwrap() + 10;
+    tampered[flip] ^= 0x01;
+
+    let (_staged_dir, server, host) = staged_timestamp_channel(&published, &tampered);
+    let tag = metadata_tag();
+
+    pull_with_options(
+        &job,
+        server.base_url(),
+        now(),
+        PullOptions {
+            floor: None,
+            recover: Some((&host, CHANNEL)),
+        },
+    )
+    .expect_err("tampered staged timestamp must not be promoted");
+    assert_eq!(
+        host.assets(&tag),
+        ["timestamp.json.incoming"],
+        "unverified staged asset must remain unpromoted"
+    );
+
+    // Case 2: valid signature, but rolled back below floor.
+    let (_staged_dir2, server2, host2) = staged_timestamp_channel(&published, &valid_ts);
+    let err = pull_with_options(
+        &job,
+        server2.base_url(),
+        now(),
+        PullOptions {
+            floor: Some(VersionFloor {
+                targets: 2,
+                snapshot: 2,
+                timestamp: 99,
+            }),
+            recover: Some((&host2, CHANNEL)),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::VersionRollback { .. }), "{err}");
+    assert_eq!(
+        host2.assets(&tag),
+        ["timestamp.json.incoming"],
+        "rolled-back staged asset must not be promoted"
+    );
+    assert_eq!(metadata_names(&job), ["root.json"]);
+}
+
+#[test]
+fn version_floor_round_trips_merges_and_rejects_unknown_fields() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("floor.json");
+    let floor = VersionFloor {
+        targets: 5,
+        snapshot: 6,
+        timestamp: 7,
+    };
+    floor.write(&path).unwrap();
+    assert_eq!(VersionFloor::read(&path).unwrap(), floor);
+
+    let merged = floor.merge_max(VersionFloor {
+        targets: 8,
+        snapshot: 4,
+        timestamp: 7,
+    });
+    assert_eq!(
+        merged,
+        VersionFloor {
+            targets: 8,
+            snapshot: 6,
+            timestamp: 7,
+        }
+    );
+
+    // Unknown/misspelled keys or a multi-channel map must fail rather than
+    // silently deserializing as zeros.
+    for bad in [
+        r#"{"timestmap": 10}"#,
+        r#"{"dev": {"targets": 5, "snapshot": 6, "timestamp": 7}}"#,
+    ] {
+        let bad_path = dir.path().join("bad-floor.json");
+        std::fs::write(&bad_path, bad).unwrap();
+        assert!(
+            VersionFloor::read(&bad_path).is_err(),
+            "{bad} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn cli_publish_and_resign_write_the_updated_version_floor() {
+    let dir = TempDir::new().unwrap();
+    let workspace = Workspace::new(dir.path().join("channel"));
+    let manifest_path = write_manifest(dir.path(), "rev-1");
+    let floor_path = dir.path().join("floor.json");
+    let cli = || std::process::Command::new(env!("CARGO_BIN_EXE_retrovert-publish"));
+
+    assert!(
+        cli()
+            .arg("init")
+            .arg(workspace.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        cli()
+            .arg("publish")
+            .arg(workspace.path())
+            .arg(&manifest_path)
+            .arg("--write-floor")
+            .arg(&floor_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        VersionFloor::read(&floor_path).unwrap(),
+        VersionFloor {
+            targets: 2,
+            snapshot: 2,
+            timestamp: 2,
+        }
+    );
+
+    assert!(
+        cli()
+            .arg("resign")
+            .arg(workspace.path())
+            .arg("--write-floor")
+            .arg(&floor_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        VersionFloor::read(&floor_path).unwrap(),
+        VersionFloor {
+            targets: 3,
+            snapshot: 3,
+            timestamp: 3,
+        }
+    );
 }

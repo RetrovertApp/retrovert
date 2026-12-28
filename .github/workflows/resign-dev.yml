@@ -31,12 +31,12 @@ jobs:
     # host. The root key is not here and takes no part in a re-sign.
     environment: channel-signing
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # The signer is built from this repository, at the revision this workflow
-      # is running from, against a committed lockfile — so the binary handed the
-      # channel's private keys is the one reviewed alongside the anchor it uses.
+      # is running from, against a committed lockfile — without a shared build
+      # cache, so the binary handed the channel's private keys is built cleanly
+      # from the reviewed source alongside the anchor it uses.
       - run: cargo build --release --locked --package retrovert-publish --bin retrovert-publish
 
       - name: Assemble a workspace holding only the online keys
@@ -72,16 +72,67 @@ jobs:
           cp "channels/$CHANNEL/root.json" workspace/repository/metadata/root.json
 
       - name: Take the chain the channel currently serves
+        env:
+          GH_TOKEN: ${{ secrets.CHANNEL_TOKEN }}
+          ENV_FLOOR: ${{ vars.CHANNEL_VERSION_FLOOR }}
         run: |
+          set -euo pipefail
+          repo_floor="channels/$CHANNEL/floor.json"
+          jq -n \
+            --arg channel "$CHANNEL" \
+            --arg env_floor "${ENV_FLOOR:-}" \
+            --slurpfile repo_floor <(if [ -f "$repo_floor" ]; then cat "$repo_floor"; else echo "{}"; fi) \
+            '
+            ($repo_floor[0] // {}) as $r |
+            (if $env_floor == "" then {} else ($env_floor | fromjson | (.[$channel] // .)) end) as $e |
+            {
+              targets: ([$r.targets // 0, $e.targets // 0] | max),
+              snapshot: ([$r.snapshot // 0, $e.snapshot // 0] | max),
+              timestamp: ([$r.timestamp // 0, $e.timestamp // 0] | max)
+            }
+            ' > workspace/floor.json
+          if ! jq -e '.targets > 0 and .snapshot > 0 and .timestamp > 0' workspace/floor.json >/dev/null; then
+            echo "::error::no non-zero version floor pinned for channel '$CHANNEL' in $repo_floor or CHANNEL_VERSION_FLOOR"
+            exit 1
+          fi
           ./target/release/retrovert-publish pull workspace \
-            --repo "$CHANNEL_REPO" --channel "$CHANNEL"
+            --repo "$CHANNEL_REPO" --channel "$CHANNEL" --recover --floor workspace/floor.json
 
       - name: Re-sign it and publish the refreshed metadata
         env:
           GH_TOKEN: ${{ secrets.CHANNEL_TOKEN }}
         run: |
           ./target/release/retrovert-publish resign workspace \
-            --repo "$CHANNEL_REPO" --channel "$CHANNEL"
+            --repo "$CHANNEL_REPO" --channel "$CHANNEL" \
+            --write-floor workspace/next-floor.json
+
+      - name: Persist the expected version floor
+        env:
+          GH_TOKEN: ${{ secrets.FLOOR_TOKEN }}
+        run: |
+          set -euo pipefail
+          next_floor=$(cat workspace/next-floor.json)
+          echo "New version floor for $CHANNEL: $next_floor"
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::warning::FLOOR_TOKEN is not set; update CHANNEL_VERSION_FLOOR or channels/$CHANNEL/floor.json with $next_floor"
+            exit 0
+          fi
+          current_env_floor=$(gh variable list --env channel-signing --repo "$GITHUB_REPOSITORY" --json name,value \
+            | jq -r '.[] | select(.name == "CHANNEL_VERSION_FLOOR") | .value')
+          updated=$(jq -cn \
+            --arg channel "$CHANNEL" \
+            --arg env_floor "$current_env_floor" \
+            --argjson next "$next_floor" \
+            '
+            (if $env_floor == "" then {} else ($env_floor | fromjson) end)
+            | if has("timestamp") then {($channel): .} else . end
+            | .[$channel] = {
+                targets: ([.[$channel].targets // 0, $next.targets] | max),
+                snapshot: ([.[$channel].snapshot // 0, $next.snapshot] | max),
+                timestamp: ([.[$channel].timestamp // 0, $next.timestamp] | max)
+              }
+            ')
+          gh variable set CHANNEL_VERSION_FLOOR --env channel-signing --repo "$GITHUB_REPOSITORY" --body "$updated"
 
       - name: Read the channel back as a client does
         run: |

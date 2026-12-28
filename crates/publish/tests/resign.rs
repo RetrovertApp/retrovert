@@ -339,6 +339,37 @@ fn the_cli_binary_resigns_a_channel_and_reports_where_its_expiries_land() {
     assert_eq!(fetch_manifest(&mut updater, at), manifest_bytes("rev-1"));
 }
 
+#[test]
+fn resigning_with_an_unauthorized_online_key_is_refused() {
+    let (_dir, workspace) = seeded_workspace();
+    let foreign = retrovert_tuf::KeyPair::from_seed(&[99u8; 32]);
+    workspace
+        .keys()
+        .write(RoleName::Timestamp, &foreign)
+        .unwrap();
+
+    let err = resign(&workspace, now()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            retrovert_publish::Error::UnauthorizedOnlineSigner {
+                role: RoleName::Timestamp,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        refresh_with_sigstore_tuf(&workspace, now())
+            .unwrap()
+            .trusted()
+            .timestamp()
+            .unwrap()
+            .version,
+        1
+    );
+}
+
 fn run(args: &[&std::ffi::OsStr]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_retrovert-publish"))
         .args(args)

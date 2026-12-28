@@ -21,7 +21,7 @@ pub use host::{GitHubReleases, ReleaseHost, Repo};
 pub use init::{InitReport, KeySet, ONLINE_ROLES, RootKeys, init};
 pub use keys::KeyStore;
 pub use publish::{PublishReport, publish};
-pub use pull::{PullReport, pull};
+pub use pull::{PullOptions, PullReport, VersionFloor, pull, pull_with_options};
 pub use resign::{ResignReport, resign};
 pub use verify::{Chain, Generation, HttpChannel, LocalChannel, check, verify};
 pub use workspace::Workspace;

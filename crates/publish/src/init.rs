@@ -4,7 +4,7 @@
 //! environment, so generating them on the publisher's machine is the whole of
 //! their custody story. The root is not, necessarily — see [`RootKeys`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -85,22 +85,25 @@ impl RootKeys {
                 threshold,
                 signing,
             } => {
-                if signing.len() < *threshold as usize {
-                    return Err(Error::NotEnoughRootSigners {
-                        present: signing.len(),
-                        threshold: *threshold,
-                    });
-                }
-
                 let authorized_ids = authorized
                     .iter()
                     .map(PublicKey::key_id)
                     .collect::<retrovert_tuf::Result<Vec<_>>>()?;
+                let mut seen = BTreeSet::new();
                 for key in signing {
                     let key_id = key.key_id()?;
                     if !authorized_ids.contains(&key_id) {
                         return Err(Error::UnauthorizedRootSigner(key_id));
                     }
+                    if !seen.insert(key_id.clone()) {
+                        return Err(Error::DuplicateRootSigner(key_id));
+                    }
+                }
+                if seen.len() < *threshold as usize {
+                    return Err(Error::NotEnoughRootSigners {
+                        present: seen.len(),
+                        threshold: *threshold,
+                    });
                 }
                 Ok(signing.iter().collect())
             }
@@ -197,11 +200,10 @@ pub fn init(
         return Err(Error::NotEmpty(workspace.path().to_path_buf()));
     }
 
-    // The root payload is built and its signers checked before anything is
-    // written. A root whose threshold no key set could meet, or which is signed
-    // by a key it never authorized, must not leave a half-made channel and a
-    // set of private keys behind it — a ceremony is over by the time anyone
-    // reads the error.
+    // Build and sign the entire metadata chain in memory before touching keys
+    // or existing channel files. Any threshold, duplicate-signer, or signing
+    // error must leave the workspace completely untouched — especially under
+    // `--force`, where a failed re-init must not wipe the existing channel.
     let root_metadata = Root::new(
         INITIAL_VERSION,
         policy::expires(RoleName::Root, now)?,
@@ -209,32 +211,6 @@ pub fn init(
     )?;
     let root_signers = keys.root.signers()?;
     let root_role = root_metadata.roles[RoleName::Root.as_str()].clone();
-
-    let store = workspace.keys();
-    store.create_dirs()?;
-    let mut written_keys = Vec::new();
-    for role in RoleName::ALL {
-        if let Some(key) = keys.get(role) {
-            store.write(role, key)?;
-            written_keys.push(store.key_path(role));
-        }
-    }
-
-    let channel = workspace.channel();
-    // A forced re-init replaces the channel wholesale. Clear the published
-    // directories first: metadata and targets from the previous channel are
-    // unreferenced by the new chain but would otherwise still be uploaded and
-    // fetchable by direct URL.
-    if force {
-        for dir in [channel.metadata_dir(), channel.targets_dir()] {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io(dir, e)),
-            }
-        }
-    }
-    channel.create_dirs()?;
 
     // Signing order is the publication order: a role is signed only after
     // everything it pins, so timestamp lands last and commits the set.
@@ -272,6 +248,32 @@ pub fn init(
         &[&keys.timestamp],
     )?
     .to_json()?;
+
+    let store = workspace.keys();
+    store.create_dirs()?;
+    let mut written_keys = Vec::new();
+    for role in RoleName::ALL {
+        if let Some(key) = keys.get(role) {
+            store.write(role, key)?;
+            written_keys.push(store.key_path(role));
+        }
+    }
+
+    let channel = workspace.channel();
+    // A forced re-init replaces the channel wholesale. Clear the published
+    // directories first: metadata and targets from the previous channel are
+    // unreferenced by the new chain but would otherwise still be uploaded and
+    // fetchable by direct URL.
+    if force {
+        for dir in [channel.metadata_dir(), channel.targets_dir()] {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io(dir, e)),
+            }
+        }
+    }
+    channel.create_dirs()?;
 
     let written = [
         (RoleName::Root, root),

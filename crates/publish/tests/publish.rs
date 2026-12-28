@@ -169,3 +169,47 @@ fn the_cli_binary_publishes_a_manifest_that_validates() {
         manifest_bytes("rev-1")
     );
 }
+
+#[test]
+fn publishing_with_swapped_online_keys_is_refused_before_writing_anything() {
+    let (dir, workspace) = seeded_workspace();
+    let store = workspace.keys();
+    let targets_key = store.read(retrovert_tuf::RoleName::Targets).unwrap();
+    let snapshot_key = store.read(retrovert_tuf::RoleName::Snapshot).unwrap();
+    // Valid PEMs, but swapped between roles.
+    store
+        .write(retrovert_tuf::RoleName::Targets, &snapshot_key)
+        .unwrap();
+    store
+        .write(retrovert_tuf::RoleName::Snapshot, &targets_key)
+        .unwrap();
+
+    let manifest_path = write_manifest(dir.path(), "rev-1");
+    let err = publish(&workspace, &manifest_path, now()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            retrovert_publish::Error::UnauthorizedOnlineSigner {
+                role: retrovert_tuf::RoleName::Targets,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(workspace.channel().targets_dir())
+            .unwrap()
+            .count(),
+        0,
+        "wrong-role key must fail before writing the manifest target"
+    );
+    assert_eq!(
+        refresh_with_sigstore_tuf(&workspace, now())
+            .unwrap()
+            .trusted()
+            .timestamp()
+            .unwrap()
+            .version,
+        1
+    );
+}

@@ -81,7 +81,7 @@ impl KeyStore {
 
     /// Write `role`'s private key as PKCS#8 PEM, readable only by its owner.
     pub fn write(&self, role: RoleName, key: &KeyPair) -> Result<()> {
-        write_private_key(&self.key_path(role), key)
+        overwrite_private_key(&self.key_path(role), key)
     }
 
     /// Read `role`'s private key back.
@@ -92,32 +92,23 @@ impl KeyStore {
 
 /// Write `key` to `path` as PKCS#8 PEM, readable only by its owner.
 ///
+/// Refuses to overwrite an existing file or symlink at `path`; use
+/// [`overwrite_private_key`] when replacement is explicitly requested. See
+/// [`KeyStore`] for the non-Unix permission caveat.
+pub fn write_private_key(path: &Path, key: &KeyPair) -> Result<()> {
+    let pem = key.to_pkcs8_pem()?;
+    write_key_file(path, pem.as_bytes(), false, true)
+}
+
+/// Write `key` to `path` as PKCS#8 PEM, replacing any existing entry.
+///
 /// Any existing entry is unlinked rather than truncated, so a symlink left at
 /// this path cannot redirect the key elsewhere and the owner-only mode applies
 /// from the moment the file exists rather than after the secret has already
 /// been written. See [`KeyStore`] for the non-Unix caveat.
-pub fn write_private_key(path: &Path, key: &KeyPair) -> Result<()> {
+pub fn overwrite_private_key(path: &Path, key: &KeyPair) -> Result<()> {
     let pem = key.to_pkcs8_pem()?;
-
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::io(path, e)),
-    }
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|e| Error::io(path, e))?;
-    file.write_all(pem.as_bytes())
-        .map_err(|e| Error::io(path, e))?;
-    // `mode` above is masked by the process umask, which can only clear bits;
-    // normalize so the stored mode does not depend on the caller's environment.
-    restrict(path, 0o600)
+    write_key_file(path, pem.as_bytes(), true, true)
 }
 
 /// Read a PKCS#8 PEM private key.
@@ -128,14 +119,54 @@ pub fn read_private_key(path: &Path) -> Result<KeyPair> {
     Ok(KeyPair::from_pkcs8_pem(&pem)?)
 }
 
-/// Write a TUF public key object as JSON.
+/// Write a TUF public key object as JSON, refusing to overwrite an existing
+/// file.
 ///
 /// This is the half of a ceremony key that travels: a holder generates a key
 /// on a machine that never joins a network, and only this file leaves it.
 pub fn write_public_key(path: &Path, key: &PublicKey) -> Result<()> {
     let mut json = serde_json::to_vec_pretty(key).map_err(retrovert_tuf::Error::from)?;
     json.push(b'\n');
-    std::fs::write(path, json).map_err(|e| Error::io(path, e))
+    write_key_file(path, &json, false, false)
+}
+
+/// Write a TUF public key object as JSON, replacing any existing entry.
+pub fn overwrite_public_key(path: &Path, key: &PublicKey) -> Result<()> {
+    let mut json = serde_json::to_vec_pretty(key).map_err(retrovert_tuf::Error::from)?;
+    json.push(b'\n');
+    write_key_file(path, &json, true, false)
+}
+
+fn write_key_file(path: &Path, bytes: &[u8], overwrite: bool, restricted: bool) -> Result<()> {
+    if overwrite {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(path, e)),
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if restricted {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| {
+        if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::KeyExists(path.to_path_buf())
+        } else {
+            Error::io(path, e)
+        }
+    })?;
+    file.write_all(bytes).map_err(|e| Error::io(path, e))?;
+    if restricted {
+        // `mode` above is masked by the process umask, which can only clear
+        // bits; normalize so the stored mode does not depend on the caller.
+        restrict(path, 0o600)?;
+    }
+    Ok(())
 }
 
 /// Read a TUF public key object written by [`write_public_key`].

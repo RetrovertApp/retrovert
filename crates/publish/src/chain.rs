@@ -12,12 +12,15 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use retrovert_tuf::{
-    Channel, MetaFile, RoleName, Signed, Snapshot, Targets, policy, published_names, versioned_name,
+    Channel, KeyPair, MetaFile, RoleName, Signed, Snapshot, Targets, policy, published_names,
+    versioned_name,
 };
 use serde::de::DeserializeOwned;
+use sigstore_tuf::Updater;
 
 use crate::error::{Error, Result};
 use crate::keys::KeyStore;
+use crate::verify::LocalChannel;
 
 /// A role as one write left it.
 #[derive(Debug, Clone)]
@@ -76,21 +79,69 @@ pub(crate) struct Committed {
     pub roles: Vec<SignedRole>,
 }
 
-/// Sign `targets` and the snapshot and timestamp that pin it with `store`'s
-/// online keys, then write all three into `channel`.
+/// The three online signing keys, verified against the channel's
+/// authenticated `root.json`.
+pub(crate) struct OnlineKeys {
+    targets: KeyPair,
+    snapshot: KeyPair,
+    timestamp: KeyPair,
+}
+
+/// Read `root.json` from `channel`'s metadata directory, reporting
+/// [`Error::MissingRoot`] when absent.
+pub(crate) fn read_root(channel: &Channel) -> Result<Vec<u8>> {
+    let root_path = channel.metadata_dir().join(RoleName::Root.file_name());
+    std::fs::read(&root_path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Error::MissingRoot(root_path.clone()),
+        _ => Error::io(&root_path, e),
+    })
+}
+
+impl OnlineKeys {
+    /// Load the online keys from `store` and verify each key ID is authorized
+    /// for its role by the channel's self-authenticated `root.json`.
+    pub fn load(channel: &Channel, store: &KeyStore) -> Result<Self> {
+        let root_bytes = read_root(channel)?;
+        // Authenticates root.json against its own signatures via the same TUF
+        // client library consumers run.
+        let updater = Updater::new(LocalChannel::new(channel), &root_bytes)?;
+        let root = updater.trusted().root();
+
+        let load_role = |role: RoleName| -> Result<KeyPair> {
+            let key = store.read(role)?;
+            let key_id = key.key_id()?;
+            let authorized = root
+                .role(role.as_str())
+                .is_some_and(|r| r.keyids.contains(&key_id));
+            if !authorized {
+                return Err(Error::UnauthorizedOnlineSigner { role, key_id });
+            }
+            Ok(key)
+        };
+
+        Ok(Self {
+            targets: load_role(RoleName::Targets)?,
+            snapshot: load_role(RoleName::Snapshot)?,
+            timestamp: load_role(RoleName::Timestamp)?,
+        })
+    }
+}
+
+/// Sign `targets` and the snapshot and timestamp that pin it with `keys`, then
+/// write all three into `channel`.
 ///
 /// `targets` carries its own version and expiry; the snapshot and timestamp
 /// take theirs from `next` and the channel's expiry policy.
 pub(crate) fn commit(
     channel: &Channel,
-    store: &KeyStore,
+    keys: &OnlineKeys,
     targets: Targets,
     next: &Next,
     now: Timestamp,
 ) -> Result<Committed> {
     let targets_version = targets.version;
     let targets_expires = targets.expires.clone();
-    let targets_bytes = Signed::new(targets, &[&store.read(RoleName::Targets)?])?.to_json()?;
+    let targets_bytes = Signed::new(targets, &[&keys.targets])?.to_json()?;
 
     let snapshot_expires = policy::expires(RoleName::Snapshot, now)?;
     let snapshot_bytes = Signed::new(
@@ -102,7 +153,7 @@ pub(crate) fn commit(
                 MetaFile::pinning(targets_version, &targets_bytes),
             )]),
         ),
-        &[&store.read(RoleName::Snapshot)?],
+        &[&keys.snapshot],
     )?
     .to_json()?;
 
@@ -113,7 +164,7 @@ pub(crate) fn commit(
             timestamp_expires.clone(),
             MetaFile::pinning(next.snapshot, &snapshot_bytes),
         ),
-        &[&store.read(RoleName::Timestamp)?],
+        &[&keys.timestamp],
     )?
     .to_json()?;
 

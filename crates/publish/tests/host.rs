@@ -35,13 +35,23 @@ impl Releases {
     }
 
     fn release_json(&self, id: u64) -> serde_json::Value {
+        // Mirror GitHub's GET /releases/tags/{tag} truncation: embed only the
+        // first 30 assets so any code relying on embedded assets misses later
+        // ones unless it paginates GET /releases/{id}/assets.
+        serde_json::json!({ "id": id, "assets": self.assets_page_json(id, 30, 1) })
+    }
+
+    fn assets_page_json(&self, id: u64, per_page: usize, page: usize) -> serde_json::Value {
+        let start = page.saturating_sub(1).saturating_mul(per_page);
         let assets: Vec<_> = self
             .assets
             .iter()
             .filter(|(_, (release, _, _))| *release == id)
+            .skip(start)
+            .take(per_page)
             .map(|(asset, (_, name, _))| serde_json::json!({ "id": asset, "name": name }))
             .collect();
-        serde_json::json!({ "id": id, "assets": assets })
+        serde_json::Value::Array(assets)
     }
 
     /// The names on `tag`'s release, sorted.
@@ -74,6 +84,9 @@ struct Host {
     state: Mutex<Releases>,
     /// Answer the next release creation with this status instead of creating.
     refuse_create: Mutex<Option<u16>>,
+    /// Status codes to return for upcoming PATCH (rename) calls before letting
+    /// them succeed.
+    rename_failures: Mutex<std::collections::VecDeque<u16>>,
     /// What the release held after each answered request.
     snapshots: Mutex<Vec<Vec<String>>>,
 }
@@ -137,6 +150,22 @@ impl Host {
                 Response::json(201, &state.release_json(id))
             }
 
+            ("GET", ["repos", _, _, "releases", release, "assets"]) => {
+                let release: u64 = release.parse().unwrap();
+                let mut per_page = 30usize;
+                let mut page = 1usize;
+                for pair in query.split('&').filter(|s| !s.is_empty()) {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k {
+                            "per_page" => per_page = v.parse().unwrap_or(30),
+                            "page" => page = v.parse().unwrap_or(1),
+                            _ => {}
+                        }
+                    }
+                }
+                Response::json(200, &state.assets_page_json(release, per_page, page))
+            }
+
             ("POST", ["repos", _, _, "releases", release, "assets"]) => {
                 let release: u64 = release.parse().unwrap();
                 let name = query.strip_prefix("name=").unwrap();
@@ -156,6 +185,14 @@ impl Host {
                 Response::json(201, &serde_json::json!({ "id": id }))
             }
 
+            ("GET", ["repos", _, _, "releases", "assets", asset]) => {
+                let asset: u64 = asset.parse().unwrap();
+                match state.assets.get(&asset) {
+                    Some((_, _, bytes)) => Response::new(200, bytes.clone()),
+                    None => Response::json(404, &serde_json::json!({ "message": "Not Found" })),
+                }
+            }
+
             ("DELETE", ["repos", _, _, "releases", "assets", asset]) => {
                 let asset: u64 = asset.parse().unwrap();
                 match state.assets.remove(&asset) {
@@ -165,6 +202,12 @@ impl Host {
             }
 
             ("PATCH", ["repos", _, _, "releases", "assets", asset]) => {
+                if let Some(status) = self.rename_failures.lock().unwrap().pop_front() {
+                    return Response::json(
+                        status,
+                        &serde_json::json!({ "message": "transient failure" }),
+                    );
+                }
                 let asset: u64 = asset.parse().unwrap();
                 let name = serde_json::from_slice::<serde_json::Value>(body).unwrap()["name"]
                     .as_str()
@@ -384,4 +427,173 @@ fn a_release_lookup_answered_with_something_else_is_not_read_as_empty() {
 
     let err = host.ensure_release(TAG, true).unwrap_err();
     assert!(err.to_string().contains("not a release"), "{err}");
+}
+
+#[test]
+fn asset_lookup_paginates_past_the_first_hundred_assets() {
+    let (state, server, host) = host();
+    host.ensure_release(TAG, true).unwrap();
+
+    // Seed 110 historical assets before timestamp.json so timestamp.json lands
+    // on page 2 of GET /releases/{id}/assets?per_page=100&page=N (and well past
+    // the 30-asset cap embedded in GET /releases/tags/{tag}).
+    {
+        let mut s = state.state.lock().unwrap();
+        let release = s.by_tag[TAG];
+        for v in 1..=110u64 {
+            let id = s.take_id();
+            s.assets
+                .insert(id, (release, format!("{v}.snapshot.json"), vec![1]));
+        }
+        let ts_id = s.take_id();
+        s.assets.insert(
+            ts_id,
+            (release, "timestamp.json".to_string(), b"old".to_vec()),
+        );
+    }
+
+    host.put_asset(TAG, "timestamp.json", b"new").unwrap();
+
+    assert_eq!(
+        state.state.lock().unwrap().bytes(TAG, "timestamp.json"),
+        Some(b"new".to_vec())
+    );
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.contains("/assets?per_page=100&page=1")),
+        "expected page 1 asset lookup: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.contains("/assets?per_page=100&page=2")),
+        "expected page 2 asset lookup: {requests:?}"
+    );
+}
+
+#[test]
+fn transient_rename_failures_are_retried_until_the_swap_lands() {
+    let (state, server, host) = host();
+    let host = host.with_retry_delay(std::time::Duration::ZERO);
+    host.ensure_release(TAG, true).unwrap();
+    host.put_asset(TAG, "timestamp.json", b"first").unwrap();
+
+    state.rename_failures.lock().unwrap().extend([503, 422]);
+
+    host.put_asset(TAG, "timestamp.json", b"second").unwrap();
+
+    assert_eq!(
+        state.state.lock().unwrap().bytes(TAG, "timestamp.json"),
+        Some(b"second".to_vec())
+    );
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.starts_with("PATCH"))
+            .count(),
+        3,
+        "two transient failures followed by success"
+    );
+}
+
+#[test]
+fn a_staged_asset_is_promoted_when_the_canonical_name_is_missing() {
+    let (state, _server, host) = host();
+    let host = host.with_retry_delay(std::time::Duration::ZERO);
+    host.ensure_release(TAG, true).unwrap();
+    host.put_asset(TAG, "timestamp.json", b"first").unwrap();
+
+    // Exhaust all 5 rename attempts so timestamp.json is deleted and only
+    // timestamp.json.incoming remains on the release.
+    state
+        .rename_failures
+        .lock()
+        .unwrap()
+        .extend([503, 503, 503, 503, 503]);
+    host.put_asset(TAG, "timestamp.json", b"second")
+        .expect_err("exhausted rename retries must fail");
+    assert_eq!(
+        state.state.lock().unwrap().names(TAG),
+        ["timestamp.json.incoming"]
+    );
+
+    let (staged_id, staged_bytes) = host
+        .fetch_staged_asset(TAG, "timestamp.json")
+        .unwrap()
+        .expect("staged timestamp must be found");
+    assert_eq!(staged_bytes, b"second");
+
+    // Promoting with a mismatched staged_id is refused.
+    assert!(
+        !host
+            .promote_staged_asset(TAG, "timestamp.json", staged_id + 999)
+            .unwrap()
+    );
+    assert!(
+        host.promote_staged_asset(TAG, "timestamp.json", staged_id)
+            .unwrap()
+    );
+    assert_eq!(
+        state.state.lock().unwrap().bytes(TAG, "timestamp.json"),
+        Some(b"second".to_vec())
+    );
+    assert_eq!(state.state.lock().unwrap().names(TAG), ["timestamp.json"]);
+    assert!(
+        !host
+            .promote_staged_asset(TAG, "timestamp.json", staged_id)
+            .unwrap(),
+        "promoting again when canonical asset exists is a no-op"
+    );
+    assert!(
+        host.fetch_staged_asset(TAG, "timestamp.json")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_retry_seeing_404_succeeds_when_the_previous_rename_already_landed() {
+    let (state, _server, host) = host();
+    let host = host.with_retry_delay(std::time::Duration::ZERO);
+    host.ensure_release(TAG, true).unwrap();
+    host.put_asset(TAG, "timestamp.json", b"first").unwrap();
+
+    // Simulate: attempt 1 returns 503 after the server actually renamed the
+    // asset (modeled here by returning 503 then 404 while renaming the asset
+    // in state before the second attempt sees 404).
+    state.rename_failures.lock().unwrap().extend([503, 404]);
+    let state_ref = Arc::clone(&state);
+    // Start a server where PATCH 1 renames in state but returns 503, and
+    // PATCH 2 returns 404 (asset ID no longer at staging).
+    let custom = TestServer::start(move |req| {
+        if req.method == "PATCH" {
+            let mut failures = state_ref.rename_failures.lock().unwrap();
+            if let Some(status) = failures.pop_front() {
+                drop(failures);
+                if status == 503 {
+                    let asset_id: u64 = req.target.rsplit('/').next().unwrap().parse().unwrap();
+                    let name =
+                        serde_json::from_slice::<serde_json::Value>(&req.body).unwrap()["name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                    if let Some(entry) = state_ref.state.lock().unwrap().assets.get_mut(&asset_id) {
+                        entry.1 = name;
+                    }
+                }
+                return Response::json(status, &serde_json::json!({ "message": "injected" }));
+            }
+        }
+        state_ref.answer(req)
+    });
+    let host = releases_on(&custom).with_retry_delay(std::time::Duration::ZERO);
+
+    host.put_asset(TAG, "timestamp.json", b"second").unwrap();
+    assert_eq!(
+        state.state.lock().unwrap().bytes(TAG, "timestamp.json"),
+        Some(b"second".to_vec())
+    );
 }

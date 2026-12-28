@@ -302,6 +302,101 @@ fn a_generated_holder_key_is_readable_only_by_its_owner() {
     );
 }
 
+#[test]
+fn keygen_refuses_to_overwrite_existing_keys_unless_forced() {
+    let dir = TempDir::new().unwrap();
+    let private = dir.path().join("holder.pem");
+    let public = dir.path().join("holder.pub.json");
+
+    let first = Command::new(env!("CARGO_BIN_EXE_retrovert-publish"))
+        .arg("keygen")
+        .arg(&private)
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+    let original_private = std::fs::read(&private).unwrap();
+    let original_public = std::fs::read(&public).unwrap();
+
+    let second = Command::new(env!("CARGO_BIN_EXE_retrovert-publish"))
+        .arg("keygen")
+        .arg(&private)
+        .output()
+        .unwrap();
+    assert!(
+        !second.status.success(),
+        "keygen must refuse to overwrite an existing key without --force"
+    );
+    assert_eq!(std::fs::read(&private).unwrap(), original_private);
+    assert_eq!(std::fs::read(&public).unwrap(), original_public);
+
+    let forced = Command::new(env!("CARGO_BIN_EXE_retrovert-publish"))
+        .args(["keygen", "--force"])
+        .arg(&private)
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert_ne!(std::fs::read(&private).unwrap(), original_private);
+    assert_ne!(std::fs::read(&public).unwrap(), original_public);
+
+    // Even when only the private key exists (no public key file), keygen without
+    // --force must refuse to overwrite it.
+    let current_private = std::fs::read(&private).unwrap();
+    std::fs::remove_file(&public).unwrap();
+    let private_only = Command::new(env!("CARGO_BIN_EXE_retrovert-publish"))
+        .arg("keygen")
+        .arg(&private)
+        .output()
+        .unwrap();
+    assert!(!private_only.status.success());
+    assert_eq!(std::fs::read(&private).unwrap(), current_private);
+
+    // Identical private and public paths (including non-canonical spellings)
+    // must be rejected even with --force so the public write cannot clobber
+    // the private PEM.
+    for dup in [private.clone(), dir.path().join(".").join("holder.pem")] {
+        let same_path = Command::new(env!("CARGO_BIN_EXE_retrovert-publish"))
+            .args(["keygen", "--force"])
+            .arg(&private)
+            .arg("--public")
+            .arg(&dup)
+            .output()
+            .unwrap();
+        assert!(!same_path.status.success(), "{dup:?} must be rejected");
+        assert_eq!(std::fs::read(&private).unwrap(), current_private);
+    }
+}
+
+#[test]
+fn duplicate_root_signers_are_refused_before_mutating_keys_or_existing_channel() {
+    let (_dir, workspace) = workspace();
+    init(&workspace, &ceremony_keys(2, &[0, 1]), now(), false).unwrap();
+
+    let original_root = read(&workspace, "root.json");
+    let original_targets_key = std::fs::read(workspace.keys().key_path(RoleName::Targets)).unwrap();
+
+    // Passing the same holder key twice with --force must fail before writing
+    // new online keys or wiping the existing channel.
+    let err = init(&workspace, &ceremony_keys(2, &[0, 0]), now(), true).unwrap_err();
+    assert!(
+        matches!(err, Error::DuplicateRootSigner(_)),
+        "expected DuplicateRootSigner, got {err}"
+    );
+    assert_eq!(
+        read(&workspace, "root.json"),
+        original_root,
+        "existing channel metadata must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read(workspace.keys().key_path(RoleName::Targets)).unwrap(),
+        original_targets_key,
+        "existing online keys must remain untouched"
+    );
+}
+
 /// `check` is the only thing a ceremony can run: no network, no published
 /// generation, and the same client library a device runs.
 mod check {

@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use jiff::Timestamp;
 use retrovert_publish::{
-    GitHubReleases, KeySet, Repo, Result, RootKeys, SignedRole, Workspace, check, init, keys,
-    publish, pull, remote, resign, verify,
+    GitHubReleases, KeySet, PullOptions, Repo, Result, RootKeys, SignedRole, VersionFloor,
+    Workspace, check, init, keys, publish, pull_with_options, remote, resign, verify,
 };
 use retrovert_tuf::KeyPair;
 
@@ -76,6 +76,10 @@ struct KeygenArgs {
     /// key's path with a `.pub.json` extension — the only half that travels.
     #[arg(long, value_name = "FILE")]
     public: Option<PathBuf>,
+
+    /// Overwrite an existing private or public key file.
+    #[arg(long)]
+    force: bool,
 }
 
 /// How the channel's `root` role is keyed.
@@ -162,6 +166,10 @@ struct PublishArgs {
     /// the channel's failed-publish drill against the real host.
     #[arg(long, value_name = "N")]
     stop_after: Option<usize>,
+
+    /// Write the new online version floor as JSON after publishing succeeds.
+    #[arg(long, value_name = "FILE")]
+    write_floor: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -172,6 +180,10 @@ struct ResignArgs {
 
     #[command(flatten)]
     host: HostArgs,
+
+    /// Write the new online version floor as JSON after re-signing succeeds.
+    #[arg(long, value_name = "FILE")]
+    write_floor: Option<PathBuf>,
 }
 
 /// Which channel to read, for a command that only reads and so needs no
@@ -195,6 +207,28 @@ struct PullArgs {
 
     #[command(flatten)]
     channel: ChannelArgs,
+
+    /// JSON file containing minimum online role versions to enforce.
+    #[arg(long, value_name = "FILE")]
+    floor: Option<PathBuf>,
+
+    /// Minimum `targets` metadata version to accept.
+    #[arg(long, value_name = "N")]
+    min_targets: Option<u64>,
+
+    /// Minimum `snapshot` metadata version to accept.
+    #[arg(long, value_name = "N")]
+    min_snapshot: Option<u64>,
+
+    /// Minimum `timestamp` metadata version to accept.
+    #[arg(long, value_name = "N")]
+    min_timestamp: Option<u64>,
+
+    /// If `timestamp.json` is missing on the release host, verify
+    /// `timestamp.json.incoming` against the pinned root and promote it.
+    /// Requires `GH_TOKEN` or `GITHUB_TOKEN`.
+    #[arg(long)]
+    recover: bool,
 }
 
 #[derive(Debug, Args)]
@@ -264,6 +298,9 @@ fn run_publish(args: &PublishArgs) -> Result<()> {
         report_push(host.repo(), channel, &pushed, &outcome);
         outcome?;
     }
+    if let Some(floor_path) = &args.write_floor {
+        VersionFloor::from_roles(&report.roles).write(floor_path)?;
+    }
     Ok(())
 }
 
@@ -283,15 +320,52 @@ fn run_resign(args: &ResignArgs) -> Result<()> {
         report_push(host.repo(), channel, &pushed, &outcome);
         outcome?;
     }
+    if let Some(floor_path) = &args.write_floor {
+        VersionFloor::from_roles(&report.roles).write(floor_path)?;
+    }
     Ok(())
 }
 
 fn run_pull(args: &PullArgs) -> Result<()> {
     let workspace = Workspace::new(&args.dir);
     let base_url = remote::base_url(&args.channel.repo, &args.channel.channel);
-    let report = pull(&workspace, &base_url, Timestamp::now())?;
+
+    let mut floor = match &args.floor {
+        Some(path) => Some(VersionFloor::read(path)?),
+        None => None,
+    };
+    if args.min_targets.is_some() || args.min_snapshot.is_some() || args.min_timestamp.is_some() {
+        let cli_floor = VersionFloor {
+            targets: args.min_targets.unwrap_or(0),
+            snapshot: args.min_snapshot.unwrap_or(0),
+            timestamp: args.min_timestamp.unwrap_or(0),
+        };
+        floor = Some(match floor {
+            Some(existing) => existing.merge_max(cli_floor),
+            None => cli_floor,
+        });
+    }
+
+    let host = if args.recover {
+        Some(GitHubReleases::from_env(args.channel.repo.clone())?)
+    } else {
+        None
+    };
+    let options = PullOptions {
+        floor,
+        recover: host.as_ref().map(|h| {
+            (
+                h as &dyn retrovert_publish::ReleaseHost,
+                args.channel.channel.as_str(),
+            )
+        }),
+    };
+    let report = pull_with_options(&workspace, &base_url, Timestamp::now(), options)?;
 
     println!("channel:  {base_url}");
+    if report.recovered {
+        println!("recovered: promoted verified timestamp.json.incoming");
+    }
     for path in &report.written {
         println!("  wrote   {}", path.display());
     }
@@ -306,8 +380,20 @@ fn run_keygen(args: &KeygenArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| args.private.with_extension("pub.json"));
 
-    keys::write_private_key(&args.private, &key)?;
-    keys::write_public_key(&public_path, &key.public())?;
+    if same_destination(&args.private, &public_path) {
+        return Err(retrovert_publish::Error::SameKeyPaths(args.private.clone()));
+    }
+    if !args.force && std::fs::symlink_metadata(&public_path).is_ok() {
+        return Err(retrovert_publish::Error::KeyExists(public_path));
+    }
+
+    if args.force {
+        keys::overwrite_private_key(&args.private, &key)?;
+        keys::overwrite_public_key(&public_path, &key.public())?;
+    } else {
+        keys::write_private_key(&args.private, &key)?;
+        keys::write_public_key(&public_path, &key.public())?;
+    }
 
     println!("key id:   {}", key.key_id()?);
     println!("private:  {}", args.private.display());
@@ -315,6 +401,26 @@ fn run_keygen(args: &KeygenArgs) -> Result<()> {
     #[cfg(not(unix))]
     println!("warning:  this platform has no owner-only enforcement; restrict that file yourself");
     Ok(())
+}
+
+/// Whether `a` and `b` address the same destination file (including via
+/// non-canonical spelling like `./k.pem` vs `k.pem`).
+fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let resolve = |p: &std::path::Path| -> Option<PathBuf> {
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            return Some(canon);
+        }
+        let parent = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+        let parent = match parent {
+            Some(dir) => std::fs::canonicalize(dir).ok()?,
+            None => std::env::current_dir().ok()?,
+        };
+        Some(parent.join(p.file_name()?))
+    };
+    matches!((resolve(a), resolve(b)), (Some(pa), Some(pb)) if pa == pb)
 }
 
 fn run_init(args: &InitArgs) -> Result<()> {

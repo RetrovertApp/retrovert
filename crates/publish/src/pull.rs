@@ -12,14 +12,13 @@
 //! and leaves it alone: a trust anchor learned from the thing it authenticates
 //! is not one.
 //!
-//! Refusing to answer reads costs one protection worth naming: `sigstore-tuf`
-//! would otherwise seed a version floor from the store, and without it a host
-//! serving an older — but still signed, still unexpired — chain would be pulled
-//! and re-signed with fresh expiries, turning a freeze into an indefinite one.
-//! A stateless job has nothing honest to build that floor from, and seeding it
-//! from the workspace would break the retry case instead: after a re-sign the
-//! workspace is deliberately a version ahead of the channel. Closing this needs
-//! a floor committed somewhere that outlives the run.
+//! Because the workspace itself is ephemeral in CI, bare [`pull`] passes no
+//! version floor: seeding a floor from local workspace files would break the
+//! retry case after a failed publish, where the workspace is already a version
+//! ahead of the channel. Callers that run unattended (such as CI workflows)
+//! pass an externally persisted [`VersionFloor`] via [`pull_with_options`], so
+//! a host serving an older — still signed, still unexpired — chain is rejected
+//! before anything is written or re-signed.
 //!
 //! One further consequence: verification includes expiry, so a channel
 //! whose metadata has already lapsed cannot be pulled, and therefore cannot be
@@ -29,17 +28,117 @@
 //! publisher's own workspace.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::Timestamp;
 use retrovert_tuf::{RoleName, published_names};
+use serde::{Deserialize, Serialize};
+use sigstore_tuf::transport::{FetchFuture, Repository};
 use sigstore_tuf::{MetadataStore, Updater};
 
-use crate::chain::SignedRole;
+use crate::chain::{self, SignedRole};
 use crate::error::{Error, Result};
+use crate::host::ReleaseHost;
+use crate::remote;
 use crate::verify::HttpChannel;
 use crate::workspace::Workspace;
+
+/// Minimum metadata versions a pulled channel must meet.
+///
+/// Prevents a compromised or stale host from serving an older — still signed,
+/// still unexpired — chain that a stateless CI job would otherwise accept and
+/// re-sign with fresh expiries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionFloor {
+    /// Minimum `targets` metadata version.
+    #[serde(default)]
+    pub targets: u64,
+    /// Minimum `snapshot` metadata version.
+    #[serde(default)]
+    pub snapshot: u64,
+    /// Minimum `timestamp` metadata version.
+    #[serde(default)]
+    pub timestamp: u64,
+}
+
+impl VersionFloor {
+    /// Build a floor from the online roles produced by `pull`, `publish`, or
+    /// `resign`.
+    #[must_use]
+    pub fn from_roles(roles: &[SignedRole]) -> Self {
+        let mut floor = Self::default();
+        for role in roles {
+            match role.role {
+                RoleName::Targets => floor.targets = role.version,
+                RoleName::Snapshot => floor.snapshot = role.version,
+                RoleName::Timestamp => floor.timestamp = role.version,
+                RoleName::Root => {}
+            }
+        }
+        floor
+    }
+
+    /// Read a floor persisted as JSON.
+    pub fn read(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        serde_json::from_slice(&bytes).map_err(|source| Error::Metadata {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Persist this floor as pretty-printed JSON.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(retrovert_tuf::Error::from)?;
+        bytes.push(b'\n');
+        std::fs::write(path, bytes).map_err(|e| Error::io(path, e))
+    }
+
+    /// Combine two floors, keeping the higher minimum for every role.
+    #[must_use]
+    pub fn merge_max(self, other: Self) -> Self {
+        Self {
+            targets: self.targets.max(other.targets),
+            snapshot: self.snapshot.max(other.snapshot),
+            timestamp: self.timestamp.max(other.timestamp),
+        }
+    }
+
+    /// Refuse any role whose version regressed below this floor.
+    pub fn check(&self, roles: &[SignedRole]) -> Result<()> {
+        for role in roles {
+            let floor = match role.role {
+                RoleName::Targets => self.targets,
+                RoleName::Snapshot => self.snapshot,
+                RoleName::Timestamp => self.timestamp,
+                RoleName::Root => 0,
+            };
+            if role.version < floor {
+                return Err(Error::VersionRollback {
+                    role: role.role,
+                    version: role.version,
+                    floor,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Optional hardening and recovery controls for [`pull_with_options`].
+#[derive(Clone, Copy, Default)]
+pub struct PullOptions<'a> {
+    /// Minimum versions the pulled chain must meet before anything is written
+    /// or promoted.
+    pub floor: Option<VersionFloor>,
+    /// When `timestamp.json` is missing on the live channel, verify
+    /// `timestamp.json.incoming` against the workspace's root (and `floor`)
+    /// and promote it on this `(host, channel)` pair.
+    pub recover: Option<(&'a dyn ReleaseHost, &'a str)>,
+}
 
 /// What `pull` wrote.
 #[derive(Debug, Clone)]
@@ -48,6 +147,9 @@ pub struct PullReport {
     pub roles: Vec<SignedRole>,
     /// Every file written, in publication order.
     pub written: Vec<PathBuf>,
+    /// Whether a missing `timestamp.json` was recovered from its verified
+    /// `.incoming` copy on the host.
+    pub recovered: bool,
 }
 
 /// Replace the online metadata of `workspace`'s channel with what the channel
@@ -56,16 +158,90 @@ pub struct PullReport {
 /// Fails without writing anything if the channel does not verify against the
 /// workspace's root.
 pub fn pull(workspace: &Workspace, base_url: &str, now: Timestamp) -> Result<PullReport> {
-    let channel = workspace.channel();
-    let root_path = channel.metadata_dir().join(RoleName::Root.file_name());
-    let root = std::fs::read(&root_path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => Error::MissingRoot(root_path.clone()),
-        _ => Error::io(&root_path, e),
-    })?;
+    pull_with_options(workspace, base_url, now, PullOptions::default())
+}
 
+/// Replace the online metadata of `workspace`'s channel with what the channel
+/// at `base_url` serves as of `now`, enforcing an optional version floor and
+/// optionally recovering a missing `timestamp.json` from its verified staged
+/// copy.
+pub fn pull_with_options(
+    workspace: &Workspace,
+    base_url: &str,
+    now: Timestamp,
+    options: PullOptions<'_>,
+) -> Result<PullReport> {
+    let channel = workspace.channel();
+    let root = chain::read_root(&channel)?;
+
+    let timestamp_missing = Arc::new(AtomicBool::new(false));
+    let tracked = TimestampTracker {
+        inner: HttpChannel::new(base_url),
+        missing: Arc::clone(&timestamp_missing),
+    };
+    let (roles, captured, recovered) = match refresh_chain(tracked, &root, now) {
+        Ok((roles, captured)) => {
+            if let Some(floor) = options.floor {
+                floor.check(&roles)?;
+            }
+            (roles, captured, false)
+        }
+        Err(err) if timestamp_missing.load(Ordering::Relaxed) => {
+            let Some((host, channel_name)) = options.recover else {
+                return Err(err);
+            };
+            let tag = remote::metadata_tag(channel_name);
+            let ts_name = RoleName::Timestamp.file_name();
+            let Some((staged_id, staged_bytes)) = host.fetch_staged_asset(&tag, &ts_name)? else {
+                return Err(err);
+            };
+            let staged_repo = StagedTimestampRepo {
+                inner: HttpChannel::new(base_url),
+                staged_timestamp: staged_bytes,
+            };
+            let (roles, captured) = refresh_chain(staged_repo, &root, now)?;
+            if let Some(floor) = options.floor {
+                floor.check(&roles)?;
+            }
+            if !host.promote_staged_asset(&tag, &ts_name, staged_id)? {
+                return Err(Error::StagedPromotionFailed { tag, name: ts_name });
+            }
+            (roles, captured, true)
+        }
+        Err(err) => return Err(err),
+    };
+
+    // Written in the chain's own order, so an interrupted pull cannot leave a
+    // timestamp naming a snapshot the workspace does not have.
+    let mut written = Vec::new();
+    for role in &roles {
+        let name = role.role.file_name();
+        let bytes = captured
+            .get(&name)
+            .ok_or_else(|| Error::IncompleteRefresh(name.clone()))?;
+        for published in published_names(role.role, role.version) {
+            channel.write_metadata(&published, bytes)?;
+            written.push(channel.metadata_dir().join(published));
+        }
+    }
+
+    Ok(PullReport {
+        roles,
+        written,
+        recovered,
+    })
+}
+
+type Refreshed = (Vec<SignedRole>, BTreeMap<String, Vec<u8>>);
+
+fn refresh_chain<R: Repository + 'static>(
+    repo: R,
+    root: &[u8],
+    now: Timestamp,
+) -> Result<Refreshed> {
     let verified = Verified::default();
     let captured = verified.share();
-    let mut updater = Updater::new(HttpChannel::new(base_url), &root)?.with_store(verified);
+    let mut updater = Updater::new(repo, root)?.with_store(verified);
     pollster::block_on(updater.refresh(now))?;
 
     let trusted = updater.trusted();
@@ -87,22 +263,62 @@ pub fn pull(workspace: &Workspace, base_url: &str, now: Timestamp) -> Result<Pul
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // Written in the chain's own order, so an interrupted pull cannot leave a
-    // timestamp naming a snapshot the workspace does not have.
-    let captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut written = Vec::new();
-    for role in &roles {
-        let name = role.role.file_name();
-        let bytes = captured
-            .get(&name)
-            .ok_or_else(|| Error::IncompleteRefresh(name.clone()))?;
-        for published in published_names(role.role, role.version) {
-            channel.write_metadata(&published, bytes)?;
-            written.push(channel.metadata_dir().join(published));
-        }
+    let captured = std::mem::take(&mut *captured.lock().unwrap_or_else(PoisonError::into_inner));
+    Ok((roles, captured))
+}
+
+/// Wraps [`HttpChannel`] to observe whether `timestamp.json` returned 404,
+/// avoiding brittle string matching on client transport errors.
+struct TimestampTracker {
+    inner: HttpChannel,
+    missing: Arc<AtomicBool>,
+}
+
+impl Repository for TimestampTracker {
+    fn fetch_metadata<'a>(&'a self, name: &'a str, max_length: u64) -> FetchFuture<'a> {
+        let missing = Arc::clone(&self.missing);
+        let is_timestamp = name == "timestamp.json";
+        let fut = self.inner.fetch_metadata(name, max_length);
+        Box::pin(async move {
+            let result = fut.await;
+            if is_timestamp && matches!(result, Ok(None)) {
+                missing.store(true, Ordering::Relaxed);
+            }
+            result
+        })
     }
 
-    Ok(PullReport { roles, written })
+    fn fetch_target<'a>(&'a self, path: &'a str, max_length: u64) -> FetchFuture<'a> {
+        self.inner.fetch_target(path, max_length)
+    }
+}
+
+/// Repository wrapper used during recovery: serves the exact staged bytes
+/// fetched by asset ID when the client asks for `timestamp.json`, and
+/// delegates every other role to [`HttpChannel`].
+struct StagedTimestampRepo {
+    inner: HttpChannel,
+    staged_timestamp: Vec<u8>,
+}
+
+impl Repository for StagedTimestampRepo {
+    fn fetch_metadata<'a>(&'a self, name: &'a str, max_length: u64) -> FetchFuture<'a> {
+        if name == "timestamp.json" {
+            let result = if self.staged_timestamp.len() as u64 > max_length {
+                Err(sigstore_tuf::Error::Transport(format!(
+                    "staged timestamp.json exceeds {max_length} bytes"
+                )))
+            } else {
+                Ok(Some(self.staged_timestamp.clone()))
+            };
+            return Box::pin(async move { result });
+        }
+        self.inner.fetch_metadata(name, max_length)
+    }
+
+    fn fetch_target<'a>(&'a self, path: &'a str, max_length: u64) -> FetchFuture<'a> {
+        self.inner.fetch_target(path, max_length)
+    }
 }
 
 /// Metadata captured as the client accepts it.

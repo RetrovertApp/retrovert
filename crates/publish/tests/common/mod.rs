@@ -229,6 +229,37 @@ impl ReleaseHost for FakeHost {
         self.log.lock().unwrap().push(format!("{tag}/{name}"));
         Ok(())
     }
+
+    fn fetch_staged_asset(&self, tag: &str, name: &str) -> Result<Option<(u64, Vec<u8>)>> {
+        let releases = self.releases.lock().unwrap();
+        let release = releases.get(tag).ok_or_else(|| Error::MissingRelease {
+            repo: "fake".to_string(),
+            tag: tag.to_string(),
+        })?;
+        if release.contains_key(name) {
+            return Ok(None);
+        }
+        let staging = format!("{name}.incoming");
+        Ok(release.get(&staging).map(|bytes| (1, bytes.clone())))
+    }
+
+    fn promote_staged_asset(&self, tag: &str, name: &str, staged_id: u64) -> Result<bool> {
+        let mut releases = self.releases.lock().unwrap();
+        let release = releases.get_mut(tag).ok_or_else(|| Error::MissingRelease {
+            repo: "fake".to_string(),
+            tag: tag.to_string(),
+        })?;
+        if release.contains_key(name) || staged_id != 1 {
+            return Ok(false);
+        }
+        let staging = format!("{name}.incoming");
+        let Some(bytes) = release.remove(&staging) else {
+            return Ok(false);
+        };
+        release.insert(name.to_string(), bytes);
+        self.log.lock().unwrap().push(format!("{tag}/{name}"));
+        Ok(true)
+    }
 }
 
 /// One release of a [`FakeHost`], read the way a client reads a base URL: one

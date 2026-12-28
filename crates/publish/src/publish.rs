@@ -15,7 +15,7 @@ use retrovert_tuf::{
     RoleName, TargetFile, Targets, manifest, metadata::sha256_map, policy, target_published_name,
 };
 
-use crate::chain;
+use crate::chain::{self, SignedRole};
 use crate::error::{Error, Result};
 use crate::workspace::Workspace;
 
@@ -28,6 +28,8 @@ pub struct PublishReport {
     pub source_revision: String,
     /// The channel's release-set number, matching its `<channel>/vN` tag.
     pub version: u64,
+    /// The three online roles as this publish left them.
+    pub roles: Vec<SignedRole>,
     /// Every file written, in publication order; the closing `timestamp.json`
     /// write commits the generation.
     pub written: Vec<PathBuf>,
@@ -49,6 +51,7 @@ pub fn publish(
     let generation_id = manifest::generation_id(&manifest_bytes);
 
     let channel = workspace.channel();
+    let keys = chain::OnlineKeys::load(&channel, &workspace.keys())?;
     let next = chain::Next::read(&channel)?;
 
     let manifest_entry = TargetFile {
@@ -64,13 +67,15 @@ pub fn publish(
 
     let target_name = target_published_name(manifest::TARGET_PATH, &generation_id);
     channel.write_target(&target_name, &manifest_bytes)?;
+    let committed = chain::commit(&channel, &keys, targets, &next, now)?;
     let mut written = vec![channel.targets_dir().join(&target_name)];
-    written.extend(chain::commit(&channel, &workspace.keys(), targets, &next, now)?.written);
+    written.extend(committed.written);
 
     Ok(PublishReport {
         generation_id,
         source_revision: manifest.source_revision,
         version: manifest.version,
+        roles: committed.roles,
         written,
     })
 }

@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use retrovert_tuf::RoleName;
+
 /// Errors produced by publish-side commands.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -125,6 +127,50 @@ pub enum Error {
     /// most likely a holder's key that was left out of the public set.
     #[error("root key id {0} is signing but is not authorized by the root being written")]
     UnauthorizedRootSigner(String),
+
+    /// The same private root key was passed more than once to sign a root.
+    #[error("root key id {0} was given more than once to sign with")]
+    DuplicateRootSigner(String),
+
+    /// An online signing key is not authorized for its role by the channel's
+    /// authenticated `root.json`.
+    #[error("online key id {key_id} for {role} is not authorized by root.json")]
+    UnauthorizedOnlineSigner {
+        /// The online role being signed.
+        role: RoleName,
+        /// The key ID read from the online key store.
+        key_id: String,
+    },
+
+    /// `keygen` was pointed at a key file that already exists without `--force`.
+    #[error("{0} already exists; pass --force to overwrite it")]
+    KeyExists(PathBuf),
+
+    /// `keygen` was given the same destination for both the private and public
+    /// key files.
+    #[error("{0}: private and public key paths must be distinct")]
+    SameKeyPaths(PathBuf),
+
+    /// A verified staged asset could not be promoted to its canonical name on
+    /// the release host (e.g. it was replaced or canonical appeared concurrently).
+    #[error("{tag}/{name}: staged asset was not promoted; re-run pull")]
+    StagedPromotionFailed {
+        /// The release tag being recovered.
+        tag: String,
+        /// The canonical asset name.
+        name: String,
+    },
+
+    /// A pulled channel served a metadata version below the expected floor.
+    #[error("{role} version {version} is below the expected floor {floor}")]
+    VersionRollback {
+        /// The role whose version regressed.
+        role: RoleName,
+        /// The version served by the channel.
+        version: u64,
+        /// The minimum version required.
+        floor: u64,
+    },
 }
 
 impl Error {
