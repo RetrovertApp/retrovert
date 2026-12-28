@@ -52,25 +52,21 @@ impl Entry {
     ) -> Self {
         let stem = path
             .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let (added, size) = std::fs::metadata(path)
-            .map(|m| {
-                let added = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
-                (added, m.len())
-            })
-            .unwrap_or((0, 0));
+            .map_or_default(|s| s.to_string_lossy().into_owned());
+        let (added, size) = std::fs::metadata(path).map_or((0, 0), |m| {
+            let added = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            (added, m.len())
+        });
         let group = path
             .strip_prefix(root)
             .ok()
             .and_then(Path::parent)
             .and_then(Path::file_name)
-            .map(|c| c.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|c| c.to_string_lossy().into_owned());
 
         let mut entry = Self {
             id,
@@ -100,12 +96,16 @@ impl Entry {
             self.year = year_of(date);
         }
         self.subsongs = u32::try_from(metadata.subsongs.len().max(1)).unwrap_or(u32::MAX);
-        self.duration_ms = metadata
+        let subsong_ms = metadata
             .subsongs
             .first()
             .and_then(|s| s.length_seconds)
-            .map_or(0, seconds_to_ms)
-            .max(number_tag(metadata, "length").map_or(0, seconds_to_ms));
+            .map_or(0, seconds_to_ms);
+        self.duration_ms = if subsong_ms > 0 {
+            subsong_ms
+        } else {
+            number_tag(metadata, "length").map_or(0, seconds_to_ms)
+        };
     }
 }
 
@@ -149,8 +149,7 @@ fn year_of(date: &str) -> u32 {
 #[must_use]
 pub fn extension(path: &Path) -> String {
     path.extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
+        .map_or_default(|e| e.to_string_lossy().to_ascii_lowercase())
 }
 
 /// The `mod` of an Amiga-style `mod.name`, in lower case: the part before the first dot,
@@ -161,8 +160,7 @@ pub fn prefix(path: &Path) -> String {
         .and_then(|n| n.to_str())
         .and_then(|n| n.split_once('.'))
         .filter(|(head, tail)| !head.is_empty() && !tail.is_empty())
-        .map(|(head, _)| head.to_ascii_lowercase())
-        .unwrap_or_default()
+        .map_or_default(|(head, _)| head.to_ascii_lowercase())
 }
 
 /// Every regular file under `root`, recursively, in a stable order: directories before
@@ -231,7 +229,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["a.xm", "b/inner/z.mod", "b/y.it"]);
         assert_eq!(walk(dir.path()), first);
-        assert!(walk(&dir.path().join("missing")).is_empty());
+        assert_eq!(walk(&dir.path().join("missing")), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -324,5 +322,52 @@ mod tests {
         assert_eq!(prefix(Path::new("/x/MOD.stardust")), "mod");
         assert_eq!(prefix(Path::new("/x/plain")), "");
         assert_eq!(prefix(Path::new("/x/.hidden")), "");
+    }
+
+    #[test]
+    fn length_tag_does_not_override_positive_subsong_length() {
+        let with_subsong = TrackMetadata {
+            tags: vec![MetadataTag {
+                key: "length".to_owned(),
+                raw_key: None,
+                value: MetadataValue::Number(240.0),
+            }],
+            subsongs: vec![MetadataSubsong {
+                index: 0,
+                name: text(""),
+                length_seconds: Some(30.5),
+            }],
+            ..TrackMetadata::default()
+        };
+        let entry = Entry::describe(
+            0,
+            Path::new("/"),
+            Path::new("/a.sid"),
+            "sid",
+            Some(&with_subsong),
+        );
+        assert_eq!(entry.duration_ms, 30_500);
+
+        let zero_subsong = TrackMetadata {
+            tags: vec![MetadataTag {
+                key: "length".to_owned(),
+                raw_key: None,
+                value: MetadataValue::Number(90.0),
+            }],
+            subsongs: vec![MetadataSubsong {
+                index: 0,
+                name: text(""),
+                length_seconds: Some(0.0),
+            }],
+            ..TrackMetadata::default()
+        };
+        let fallback = Entry::describe(
+            1,
+            Path::new("/"),
+            Path::new("/b.sid"),
+            "sid",
+            Some(&zero_subsong),
+        );
+        assert_eq!(fallback.duration_ms, 90_000);
     }
 }

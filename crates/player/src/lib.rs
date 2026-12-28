@@ -186,12 +186,47 @@ impl PlayerBackend {
         let mut file = File::open(path).map_err(BackendError::Media)?;
         let total_size = file.metadata().map_err(BackendError::Media)?.len();
         let mut probe = [0_u8; MEDIA_PROBE_BYTES];
-        let probe_size = file.read(&mut probe).map_err(BackendError::Media)?;
+        let probe_size = read_probe(&mut file, &mut probe).map_err(BackendError::Media)?;
         let path_text = path.to_string_lossy();
         self.runtime
             .select(&probe[..probe_size], &path_text, total_size)
             .ok_or(BackendError::NoPlugin)
     }
+}
+
+fn read_probe<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn media_extension_for(extensions: &std::collections::HashSet<String>, path: &Path) -> String {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map_or_default(str::to_ascii_lowercase);
+    if !extension.is_empty() && extensions.contains(&extension) {
+        return extension;
+    }
+    if let Some(prefix) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once('.'))
+        .filter(|(head, tail)| !head.is_empty() && !tail.is_empty())
+        .map(|(head, _)| head.to_ascii_lowercase())
+    {
+        if extensions.contains(&prefix) {
+            return prefix;
+        }
+    }
+    extension
 }
 
 impl PlaybackBackend for PlayerBackend {
@@ -203,11 +238,7 @@ impl PlaybackBackend for PlayerBackend {
         self.session = None;
         let plugin = self.select(path)?;
         let plugin_name = plugin.name().to_owned();
-        let media_extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let media_extension = media_extension_for(&self.extensions, path);
         let mut player = plugin.open_prepared_with_target(
             &path.to_string_lossy(),
             u32::from(subsong),
@@ -391,6 +422,7 @@ mod tests {
             assert!(rendered.is_ok_and(|samples| !samples.is_empty()));
         }
         assert_eq!(backend.plugin_name(), expected_name);
+        assert_eq!(backend.media_extension(), expected_extension);
         let Some(layout) = backend.visualization_layout().cloned() else {
             panic!("{expected_name} did not publish a visualization layout");
         };
@@ -459,6 +491,93 @@ mod tests {
             "data/test_data/music/tfmx/mdat.lovely_feelings",
             "tfmx",
             "mdat",
+        );
+    }
+
+    #[test]
+    fn read_probe_retries_eintr_and_loops_short_reads() {
+        struct ChunkedReader<'a> {
+            steps: &'a [std::io::Result<&'a [u8]>],
+            index: usize,
+        }
+
+        impl Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(step) = self.steps.get(self.index) else {
+                    return Ok(0);
+                };
+                self.index += 1;
+                match step {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(error) => Err(std::io::Error::new(error.kind(), "injected")),
+                }
+            }
+        }
+
+        let steps = [
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "eintr",
+            )),
+            Ok(&b"M."[..]),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "eintr",
+            )),
+            Ok(&b"K.!"[..]),
+            Ok(&b""[..]),
+        ];
+        let mut reader = ChunkedReader {
+            steps: &steps,
+            index: 0,
+        };
+        let mut probe = [0_u8; 8];
+        let read = read_probe(&mut reader, &mut probe);
+        assert!(read.is_ok(), "{read:?}");
+        assert_eq!(read.ok(), Some(5));
+        assert_eq!(&probe[..5], b"M.K.!");
+
+        let err_steps = [Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ))];
+        let mut failing = ChunkedReader {
+            steps: &err_steps,
+            index: 0,
+        };
+        let failed = read_probe(&mut failing, &mut probe);
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn media_extension_for_handles_suffix_and_prefix_formats() {
+        let extensions: std::collections::HashSet<String> = ["mod", "mdat", "sid"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            media_extension_for(&extensions, Path::new("/music/song.MOD")),
+            "mod"
+        );
+        assert_eq!(
+            media_extension_for(&extensions, Path::new("/music/MDAT.lovely_feelings")),
+            "mdat"
+        );
+        assert_eq!(
+            media_extension_for(&extensions, Path::new("/music/mdat.a.b")),
+            "mdat"
+        );
+        assert_eq!(
+            media_extension_for(&extensions, Path::new("/music/unknown.bin")),
+            "bin"
+        );
+        assert_eq!(
+            media_extension_for(&extensions, Path::new("/music/.hidden")),
+            ""
         );
     }
 }

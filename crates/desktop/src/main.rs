@@ -43,8 +43,12 @@ const MAX_FRAMES: u32 = 4_096;
 /// How much audio the worker keeps decoded ahead of the device.
 const BUFFERED_SAMPLES: usize = (SAMPLE_RATE as usize / 5) * CHANNELS as usize;
 /// The worker's pace between render top-ups.
-const WORKER_SLEEP: Duration = Duration::from_millis(2);
+const WORKER_SLEEP_MS: u64 = 2;
+const WORKER_SLEEP: Duration = Duration::from_millis(WORKER_SLEEP_MS);
+/// Frames decoded per worker tick when running silently without an output stream.
+const SILENT_FRAMES: u32 = (SAMPLE_RATE / 1_000) * WORKER_SLEEP_MS as u32;
 
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     Play(PathBuf),
     Stop,
@@ -82,7 +86,7 @@ fn main() {
 
     // The device pulls from this ring; the worker keeps it topped up.
     let ring: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let _stream = match start_output(&ring) {
+    let stream = match start_output(&ring) {
         Ok(stream) => Some(stream),
         Err(message) => {
             eprintln!("no audio output ({message}); decoding continues silently");
@@ -90,14 +94,12 @@ fn main() {
         }
     };
 
+    let worker_ring = stream.as_ref().map(|_| Arc::clone(&ring));
     let files = options.files.clone();
     let (commands, worker_commands) = channel();
-    let worker = {
-        let ring = Arc::clone(&ring);
-        std::thread::Builder::new()
-            .name("audio-worker".to_string())
-            .spawn(move || worker_main(&options, &ring, &worker_commands))
-    };
+    let worker = std::thread::Builder::new()
+        .name("audio-worker".to_string())
+        .spawn(move || worker_main(&options, worker_ring.as_deref(), &worker_commands));
     let worker = match worker {
         Ok(worker) => worker,
         Err(e) => {
@@ -188,7 +190,11 @@ fn start_output(ring: &Arc<Mutex<VecDeque<f32>>>) -> Result<cpal::Stream, String
 /// The audio worker: owns the backend and the catalog, drains commands,
 /// keeps the ring fed, and closes finished sessions so the catalog can
 /// activate at the stop boundary.
-fn worker_main(options: &Options, ring: &Arc<Mutex<VecDeque<f32>>>, commands: &Receiver<Command>) {
+fn worker_main(
+    options: &Options,
+    ring: Option<&Mutex<VecDeque<f32>>>,
+    commands: &Receiver<Command>,
+) {
     let mut backend = PlayerBackend::new(
         &[],
         VisualizationConfig::default(),
@@ -221,23 +227,26 @@ fn worker_main(options: &Options, ring: &Arc<Mutex<VecDeque<f32>>>, commands: &R
 
     loop {
         match commands.try_recv() {
-            Ok(Command::Play(path)) => match catalog.mount(&mut backend, &path, 0) {
-                Ok(()) => println!(
-                    "playing {} via {} (generation {})",
-                    path.display(),
-                    backend.plugin_name(),
-                    catalog.active_generation().unwrap_or("none")
-                ),
-                Err(e) => eprintln!("could not play {}: {e}", path.display()),
-            },
-            Ok(Command::Stop) => backend.close(),
+            Ok(Command::Play(path)) => {
+                clear_ring(ring);
+                match catalog.mount(&mut backend, &path, 0) {
+                    Ok(()) => println!(
+                        "playing {} via {} (generation {})",
+                        path.display(),
+                        backend.plugin_name(),
+                        catalog.active_generation().unwrap_or("none")
+                    ),
+                    Err(e) => eprintln!("could not play {}: {e}", path.display()),
+                }
+            }
+            Ok(Command::Stop) => {
+                backend.close();
+                clear_ring(ring);
+            }
             Ok(Command::Seek(ms)) => match backend.seek(ms) {
                 Some(reached) => {
                     // The queued audio belongs to where the song was.
-                    match ring.lock() {
-                        Ok(mut ring) => ring.clear(),
-                        Err(poisoned) => poisoned.into_inner().clear(),
-                    }
+                    clear_ring(ring);
                     println!("seeked to {reached} ms");
                 }
                 None => eprintln!("{} cannot seek this song", backend.plugin_name()),
@@ -269,23 +278,38 @@ fn worker_main(options: &Options, ring: &Arc<Mutex<VecDeque<f32>>>, commands: &R
     }
 }
 
-fn top_up(backend: &mut PlayerBackend, ring: &Arc<Mutex<VecDeque<f32>>>) {
-    let buffered = match ring.lock() {
-        Ok(ring) => ring.len(),
-        Err(poisoned) => poisoned.into_inner().len(),
-    };
-    if buffered >= BUFFERED_SAMPLES {
-        return;
+fn clear_ring(ring: Option<&Mutex<VecDeque<f32>>>) {
+    if let Some(ring) = ring {
+        ring.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
-    let missing_frames = (BUFFERED_SAMPLES - buffered) / CHANNELS as usize;
-    let frames = u32::try_from(missing_frames).unwrap_or(MAX_FRAMES);
-    match backend.render(frames.min(MAX_FRAMES)) {
+}
+
+fn top_up(backend: &mut impl PlaybackBackend, ring: Option<&Mutex<VecDeque<f32>>>) {
+    let frames = match ring {
+        Some(ring) => {
+            let buffered = ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
+            if buffered >= BUFFERED_SAMPLES {
+                return;
+            }
+            let missing_frames = (BUFFERED_SAMPLES - buffered) / CHANNELS as usize;
+            u32::try_from(missing_frames)
+                .unwrap_or(MAX_FRAMES)
+                .min(MAX_FRAMES)
+        }
+        None => SILENT_FRAMES,
+    };
+    match backend.render(frames) {
         Ok(samples) if !samples.is_empty() => {
-            let mut ring = match ring.lock() {
-                Ok(ring) => ring,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            ring.extend(samples.iter().copied());
+            if let Some(ring) = ring {
+                ring.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(samples.iter().copied());
+            }
         }
         Ok(_) => {}
         Err(e) => {
@@ -339,29 +363,39 @@ fn repl(commands: &Sender<Command>, files: &[PathBuf]) {
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
-        let mut words = line.split_whitespace();
-        let command = match (words.next(), words.next()) {
-            (Some("play"), Some(what)) => Command::Play(resolve_file(files, what)),
-            (Some("stop"), _) => Command::Stop,
-            (Some("seek"), Some(ms)) => match ms.parse::<i64>() {
-                Ok(ms) => Command::Seek(ms),
-                Err(_) => {
-                    eprintln!("seek takes whole milliseconds");
-                    continue;
+        match parse_command(&line, files) {
+            Ok(Some(Command::Quit)) => break,
+            Ok(Some(command)) => {
+                if commands.send(command).is_err() {
+                    break;
                 }
-            },
-            (Some("status"), _) => Command::Status,
-            (Some("check"), _) => Command::Check,
-            (Some("quit") | Some("exit"), _) => break,
-            (None, _) => continue,
-            (Some(other), _) => {
-                eprintln!("unknown command: {other}");
-                continue;
             }
-        };
-        if commands.send(command).is_err() {
-            break;
+            Ok(None) => {}
+            Err(message) => eprintln!("{message}"),
         }
+    }
+}
+
+fn parse_command(line: &str, files: &[PathBuf]) -> Result<Option<Command>, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let (verb, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(v, r)| (v, r.trim_start()));
+    match verb {
+        "play" if !rest.is_empty() => Ok(Some(Command::Play(resolve_file(files, rest)))),
+        "play" => Err("play needs a path or index".to_string()),
+        "stop" => Ok(Some(Command::Stop)),
+        "seek" => rest
+            .parse::<i64>()
+            .map(|ms| Some(Command::Seek(ms)))
+            .map_err(|_| "seek takes whole milliseconds".to_string()),
+        "status" => Ok(Some(Command::Status)),
+        "check" => Ok(Some(Command::Check)),
+        "quit" | "exit" => Ok(Some(Command::Quit)),
+        other => Err(format!("unknown command: {other}")),
     }
 }
 
@@ -373,4 +407,123 @@ fn resolve_file(files: &[PathBuf], what: &str) -> PathBuf {
         }
     }
     PathBuf::from(what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    use retrovert_host::service::TrackMetadata;
+    use retrovert_host::visualization::{VizLayout, VizSnapshot};
+    use retrovert_player::BackendError;
+
+    struct FakeBackend {
+        render_calls: usize,
+        rendered_frames: u64,
+        buf: Vec<f32>,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            Self {
+                render_calls: 0,
+                rendered_frames: 0,
+                buf: Vec::new(),
+            }
+        }
+    }
+
+    impl PlaybackBackend for FakeBackend {
+        fn is_live(&self) -> bool {
+            true
+        }
+        fn mount(&mut self, _path: &Path, _subsong: u16) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn toggle_pause(&mut self) -> Option<bool> {
+            None
+        }
+        fn probe_metadata(&self, _path: &Path) -> Result<Option<TrackMetadata>, BackendError> {
+            Ok(None)
+        }
+        fn can_handle_extension(&self, _extension: &str) -> bool {
+            false
+        }
+        fn render(&mut self, frames: u32) -> Result<&[f32], BackendError> {
+            self.render_calls += 1;
+            self.rendered_frames += u64::from(frames);
+            self.buf
+                .resize(frames as usize * usize::from(CHANNELS), 0.25);
+            Ok(&self.buf)
+        }
+        fn seek(&mut self, _position_ms: i64) -> Option<i64> {
+            None
+        }
+        fn position_ms(&self) -> Option<i64> {
+            None
+        }
+        fn visualization_layout(&self) -> Option<&Arc<VizLayout>> {
+            None
+        }
+        fn capture(&mut self, _snapshot: &mut VizSnapshot) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn status(&self) -> PlaybackStatus {
+            PlaybackStatus::Playing
+        }
+        fn plugin_name(&self) -> &str {
+            "fake"
+        }
+        fn media_extension(&self) -> &str {
+            "mod"
+        }
+    }
+
+    #[test]
+    fn parse_command_preserves_spaces_in_play_paths() {
+        let files = [PathBuf::from("/music/first song.mod")];
+        assert_eq!(
+            parse_command("play /music/My Favorite Song.mod", &files),
+            Ok(Some(Command::Play(PathBuf::from(
+                "/music/My Favorite Song.mod"
+            ))))
+        );
+        assert_eq!(
+            parse_command("  play   0  ", &files),
+            Ok(Some(Command::Play(PathBuf::from("/music/first song.mod"))))
+        );
+        assert!(parse_command("play", &files).is_err());
+        assert_eq!(
+            parse_command("seek 1500", &files),
+            Ok(Some(Command::Seek(1500)))
+        );
+        assert_eq!(parse_command("stop", &files), Ok(Some(Command::Stop)));
+        assert_eq!(parse_command("quit", &files), Ok(Some(Command::Quit)));
+        assert_eq!(parse_command("   ", &files), Ok(None));
+    }
+
+    #[test]
+    fn silent_top_up_never_stalls_and_clear_ring_drains_buffered_audio() {
+        let mut backend = FakeBackend::new();
+        for _ in 0..250 {
+            top_up(&mut backend, None);
+        }
+        assert_eq!(backend.render_calls, 250);
+        assert_eq!(backend.rendered_frames, 250 * u64::from(SILENT_FRAMES));
+
+        let ring = Mutex::new(VecDeque::new());
+        let mut buffered_backend = FakeBackend::new();
+        top_up(&mut buffered_backend, Some(&ring));
+        assert!(!ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
+        clear_ring(Some(&ring));
+        assert!(ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
+    }
 }

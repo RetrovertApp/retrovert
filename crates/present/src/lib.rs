@@ -198,13 +198,22 @@ pub struct PatternGrid {
 
 impl PatternGrid {
     /// Reserves `row_budget` rows of `channels` channels of `columns`. Setup cadence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row_budget * channels * columns.len()` overflows `usize`.
     #[must_use]
     pub fn new(channels: usize, columns: &[GridColumn], row_budget: usize) -> Self {
+        let stride = channels
+            .checked_mul(columns.len())
+            .expect("pattern grid row stride overflow");
+        let total_cells = row_budget
+            .checked_mul(stride)
+            .expect("pattern grid capacity overflow");
         Self {
             columns: columns.into(),
             channels,
-            cells: vec![GridCell::default(); row_budget * channels * columns.len()]
-                .into_boxed_slice(),
+            cells: vec![GridCell::default(); total_cells].into_boxed_slice(),
             rows: 0,
             window_lo: 0,
             cursor: 0,
@@ -305,8 +314,8 @@ impl PatternGrid {
         if self.key == Some(key) {
             return false;
         }
-        self.key = Some(key);
         self.load(position.window_lo, position.row, snapshot.cells());
+        self.key = Some(key);
         true
     }
 
@@ -315,12 +324,13 @@ impl PatternGrid {
     pub fn load(&mut self, window_lo: u32, cursor: u32, cells: &[RVPatternCell]) {
         self.cursor = cursor;
         self.window_lo = window_lo;
+        self.key = None;
         let stride = self.channels * self.columns.len();
-        let rows = if stride == 0 {
-            0
-        } else {
-            (cells.len() / stride).min(self.cells.len() / stride)
-        };
+        let rows = cells
+            .len()
+            .min(self.cells.len())
+            .checked_div(stride)
+            .unwrap_or(0);
         self.rows = rows;
         let columns = self.columns.len();
         for (i, (dst, src)) in self.cells[..rows * stride]
@@ -344,7 +354,7 @@ impl PatternGrid {
         let n = src.len().min(self.cells.len());
         self.cells[..n].copy_from_slice(&src[..n]);
         let stride = self.channels * self.columns.len();
-        self.rows = if stride == 0 { 0 } else { n / stride };
+        self.rows = n.checked_div(stride).unwrap_or(0);
         self.window_lo = other.window_lo;
         self.cursor = other.cursor;
         self.key = other.key;
@@ -407,14 +417,9 @@ impl VuMeter {
     pub fn tick(&mut self, readings: &[f32]) {
         let n = readings.len().min(self.levels.len());
         for (level, &reading) in self.levels[..n].iter_mut().zip(readings) {
-            let reading = reading.clamp(0.0, 1.0);
-            *level = if reading >= *level {
-                reading
-            } else {
-                (*level - self.fall).max(reading)
-            };
+            Self::apply_reading(level, Self::sanitize(reading), self.fall);
         }
-        self.len = n;
+        self.truncate(n);
     }
 
     /// Feeds one capture. A decoder that reports VU levels is believed; one that reports only
@@ -430,22 +435,42 @@ impl VuMeter {
                 .scope(channel)
                 .unwrap_or(&[])
                 .iter()
+                .copied()
+                .filter(|s| s.is_finite())
                 .fold(0.0_f32, |peak, s| peak.max(s.abs()))
                 .clamp(0.0, 1.0);
-            let level = &mut self.levels[channel];
-            *level = if reading >= *level {
-                reading
-            } else {
-                (*level - self.fall).max(reading)
-            };
+            Self::apply_reading(&mut self.levels[channel], reading, self.fall);
         }
-        self.len = channels;
+        self.truncate(channels);
     }
 
     /// Drops every level to silence, as when a song is unmounted.
     pub fn clear(&mut self) {
         self.levels.fill(0.0);
         self.len = 0;
+    }
+
+    fn sanitize(reading: f32) -> f32 {
+        if reading.is_finite() {
+            reading.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn apply_reading(level: &mut f32, reading: f32, fall: f32) {
+        *level = if reading >= *level {
+            reading
+        } else {
+            (*level - fall).max(reading)
+        };
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.levels[len..self.len].fill(0.0);
+        }
+        self.len = len;
     }
 }
 
@@ -636,6 +661,55 @@ mod tests {
         meter.tick(&[3.0, -1.0, 0.5]);
         assert_eq!(meter.levels(), &[1.0, 0.0]);
         meter.clear();
-        assert!(meter.levels().is_empty());
+        assert_eq!(meter.levels(), []);
+    }
+
+    #[test]
+    fn vu_sanitizes_non_finite_readings_and_zeroes_shrunk_channels() {
+        let mut meter = VuMeter::new(4, 0.25);
+        meter.tick(&[0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        assert_eq!(meter.levels(), &[0.5, 0.0, 0.0, 0.0]);
+        meter.tick(&[f32::NAN, f32::NAN]);
+        assert_eq!(meter.levels(), &[0.25, 0.0]);
+
+        meter.tick(&[0.8, 0.9, 1.0, 0.7]);
+        meter.tick(&[0.8, 0.9]);
+        assert_eq!(meter.levels(), &[0.8, 0.9]);
+        meter.tick(&[0.8, 0.9, 0.0, 0.0]);
+        assert_eq!(meter.levels(), &[0.8, 0.9, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn pattern_grid_load_clears_cached_snapshot_key() {
+        let mut g = grid();
+        g.key = Some((1, 0, 4));
+        g.load(0, 1, &[cell("C-4"); 6]);
+        assert_eq!(g.key, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "pattern grid capacity overflow")]
+    fn pattern_grid_new_panics_on_capacity_overflow() {
+        let cols = [GridColumn {
+            width: 3,
+            kind: RVColumnKind::Note,
+        }];
+        let _ = PatternGrid::new(2, &cols, usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "pattern grid row stride overflow")]
+    fn pattern_grid_new_panics_on_stride_overflow() {
+        let cols = [
+            GridColumn {
+                width: 3,
+                kind: RVColumnKind::Note,
+            },
+            GridColumn {
+                width: 2,
+                kind: RVColumnKind::Instrument,
+            },
+        ];
+        let _ = PatternGrid::new(usize::MAX, &cols, 0);
     }
 }
