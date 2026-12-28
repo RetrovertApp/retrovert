@@ -26,6 +26,21 @@ use record::ActivationLog;
 pub use record::{Event, EventKind};
 pub use retrovert_updater::{ChannelConfig, StatusSnapshot, WorkerConfig};
 
+/// The extracted payload directory for the generation recorded as active
+/// beneath `root`, when one is recorded, not refused or mid-attempt,
+/// and its directory exists on disk.
+///
+/// Read-only: never modifies `activation.json` or extracts archives.
+#[must_use]
+pub fn active_payload_dir(root: &Path) -> Option<PathBuf> {
+    let active = ActivationLog::read_active(&root.join("activation.json"))?;
+    payload::check_name(&active).ok()?;
+    let dir = PayloadStore::new(root.join("payloads")).dir_of(&active);
+    std::fs::symlink_metadata(&dir)
+        .is_ok_and(|meta| meta.is_dir())
+        .then_some(dir)
+}
+
 /// Constructing the catalog failed; everything after construction is not
 /// fatal and lands in the activation record instead.
 #[derive(Debug, thiserror::Error)]
@@ -186,6 +201,9 @@ impl PluginCatalog {
         if self.pending.is_some() {
             backend.close();
             self.activate(backend);
+            while self.pending.is_some() && self.loaded.is_none() {
+                self.activate(backend);
+            }
         }
         backend.mount(path, subsong)
     }
@@ -199,6 +217,12 @@ impl PluginCatalog {
     #[must_use]
     pub fn active_generation(&self) -> Option<&str> {
         self.loaded.as_deref()
+    }
+
+    /// The extracted payload directory for the generation currently live.
+    #[must_use]
+    pub fn active_payload_dir(&self) -> Option<PathBuf> {
+        self.loaded.as_deref().map(|id| self.payloads.dir_of(id))
     }
 
     /// A completed generation waiting for the next mount/stop boundary.
@@ -226,6 +250,7 @@ impl PluginCatalog {
         }
         self.booted = true;
         let mut generations = self.updater.generations().unwrap_or_default();
+        generations.retain(|generation| !self.log.is_refused(generation.id()));
         generations.sort_by_key(|generation| modified(generation.dir()));
         // The recorded active generation re-probes first; the rest wait
         // newest-first in case it is gone or refuses to load.
@@ -255,22 +280,35 @@ impl PluginCatalog {
             self.boot_queue.clear();
             return;
         }
-        let libraries =
+        if self.log.is_refused(generation.id()) {
+            log::warn!(
+                "catalog: skipping previously refused generation {}",
+                generation.id()
+            );
+            if self.loaded.is_none() {
+                self.pending = self.boot_queue.pop();
+            }
+            return;
+        }
+        let ensured =
             match self
                 .payloads
                 .ensure(generation.id(), generation.dir(), generation.artifacts())
             {
-                Ok(libraries) => libraries,
+                Ok(ensured) => ensured,
                 Err(detail) => {
                     log::error!("catalog: {} would not extract: {detail}", generation.id());
                     self.log.extract_failed(generation.id(), detail);
-                    self.recover(backend, generation.id());
+                    if self.loaded.is_none() {
+                        self.pending = self.boot_queue.pop();
+                    }
                     return;
                 }
             };
 
-        let report = backend.swap_plugins(&libraries);
-        if accepted(&report, generation.artifacts().len()) {
+        let expected = generation.artifacts().len();
+        let report = self.swap_with_reextract(backend, &generation, &ensured);
+        if accepted(&report, expected) {
             log::info!(
                 "catalog: activated {} ({} plugins)",
                 generation.id(),
@@ -281,11 +319,48 @@ impl PluginCatalog {
             self.boot_queue.clear();
             self.clean_up(&generation);
         } else {
-            let detail = describe(&report, generation.artifacts().len());
+            let detail = describe(&report, expected);
             log::error!("catalog: {} was refused: {detail}", generation.id());
             self.log.probe_failed(generation.id(), detail);
             self.recover(backend, generation.id());
         }
+    }
+
+    /// Swap `ensured` into `backend`, recording the pre-swap attempt marker
+    /// and re-extracting once if a reused cached payload is refused.
+    fn swap_with_reextract(
+        &mut self,
+        backend: &mut PlayerBackend,
+        generation: &Generation,
+        ensured: &payload::EnsuredPayload,
+    ) -> SwapReport {
+        let expected = generation.artifacts().len();
+        self.log.begin_attempt(generation.id());
+        let mut report = backend.swap_plugins(&ensured.libraries);
+        if !accepted(&report, expected) && ensured.reused {
+            log::warn!(
+                "catalog: {} refused from cached payload; re-extracting once",
+                generation.id()
+            );
+            // Drop any partially-loaded libraries before replacing the payload
+            // tree so Windows does not refuse to delete mapped DLLs.
+            let _ = backend.swap_plugins(&[]);
+            match self
+                .payloads
+                .reextract(generation.id(), generation.dir(), generation.artifacts())
+            {
+                Ok(fresh) => {
+                    report = backend.swap_plugins(&fresh);
+                }
+                Err(detail) => {
+                    log::error!(
+                        "catalog: {} re-extraction failed: {detail}",
+                        generation.id()
+                    );
+                }
+            }
+        }
+        report
     }
 
     /// Put a working set back after `refused` did not activate.
@@ -298,15 +373,17 @@ impl PluginCatalog {
             self.pending = self.boot_queue.pop();
             return;
         };
-        let reloaded = self.find(&previous).and_then(|generation| {
-            let libraries = self
-                .payloads
-                .ensure(generation.id(), generation.dir(), generation.artifacts())
-                .ok()?;
-            let report = backend.swap_plugins(&libraries);
-            accepted(&report, generation.artifacts().len()).then_some(())
+        let reloaded = self.find(&previous).is_some_and(|generation| {
+            let Ok(ensured) =
+                self.payloads
+                    .ensure(generation.id(), generation.dir(), generation.artifacts())
+            else {
+                return false;
+            };
+            let report = self.swap_with_reextract(backend, &generation, &ensured);
+            accepted(&report, generation.artifacts().len())
         });
-        if reloaded.is_some() {
+        if reloaded {
             self.log
                 .fell_back(refused, &previous, "the previous set was reloaded".into());
         } else {
@@ -585,5 +662,198 @@ mod tests {
         let mut expected = vec![old.clone(), newest.clone()];
         expected.sort();
         assert_eq!(remaining, expected, "active and previous survive");
+    }
+
+    #[test]
+    fn extract_failed_with_loaded_generation_keeps_backend_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = generation_id("a");
+        install(dir.path(), &good, &[]);
+
+        let mut catalog = catalog(dir.path());
+        let mut backend = backend();
+        catalog.tick(&mut backend);
+        assert_eq!(catalog.active_generation(), Some(good.as_str()));
+
+        let bad = generation_id("b");
+        install(
+            dir.path(),
+            &bad,
+            &[("spu", b"not a valid zstd archive".to_vec())],
+        );
+        let broken = catalog.find(&bad).expect("the published update");
+        catalog.inject_pending(broken);
+        catalog.tick(&mut backend);
+
+        assert_eq!(catalog.active_generation(), Some(good.as_str()));
+        let kinds: Vec<EventKind> = catalog.history().iter().map(|e| e.what).collect();
+        assert_eq!(kinds, vec![EventKind::Activated, EventKind::ExtractFailed]);
+    }
+
+    #[test]
+    fn cold_boot_mount_drains_boot_queue_past_failed_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = generation_id("a");
+        let bad_extract = generation_id("b");
+        let bad_probe = generation_id("c");
+        install(dir.path(), &good, &[]);
+        std::thread::sleep(Duration::from_millis(20));
+        install(
+            dir.path(),
+            &bad_extract,
+            &[("spu", b"corrupt archive".to_vec())],
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        install(
+            dir.path(),
+            &bad_probe,
+            &[("spu", garbage_plugin_archive("spu"))],
+        );
+
+        let mut catalog = catalog(dir.path());
+        let mut backend = backend();
+        // Cold-boot mount should drain past both failing candidates in one call.
+        let _ = catalog.mount(&mut backend, Path::new("nonexistent.mod"), 0);
+
+        assert_eq!(catalog.active_generation(), Some(good.as_str()));
+        let kinds: Vec<EventKind> = catalog.history().iter().map(|e| e.what).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EventKind::ProbeFailed,
+                EventKind::ExtractFailed,
+                EventKind::Activated
+            ]
+        );
+    }
+
+    #[test]
+    fn crash_loop_attempting_marker_skips_crashing_generation_on_next_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = generation_id("a");
+        let crashed = generation_id("b");
+        install(dir.path(), &good, &[]);
+        std::thread::sleep(Duration::from_millis(20));
+        install(
+            dir.path(),
+            &crashed,
+            &[("spu", garbage_plugin_archive("spu"))],
+        );
+        fs::write(
+            dir.path().join("activation.json"),
+            serde_json::json!({
+                "schema": 1,
+                "active": crashed,
+                "attempting": crashed
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut catalog = catalog(dir.path());
+        let mut backend = backend();
+        catalog.tick(&mut backend);
+
+        assert_eq!(catalog.active_generation(), Some(good.as_str()));
+        assert_eq!(catalog.pending_generation(), None);
+        let kinds: Vec<EventKind> = catalog.history().iter().map(|e| e.what).collect();
+        assert_eq!(kinds, vec![EventKind::ProbeFailed, EventKind::Activated]);
+    }
+
+    #[test]
+    fn refused_generation_is_skipped_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = generation_id("a");
+        let bad = generation_id("b");
+        install(dir.path(), &good, &[]);
+        std::thread::sleep(Duration::from_millis(20));
+        install(dir.path(), &bad, &[("spu", garbage_plugin_archive("spu"))]);
+
+        {
+            let mut catalog = catalog(dir.path());
+            let mut backend = backend();
+            catalog.tick(&mut backend);
+            assert_eq!(catalog.active_generation(), None);
+        }
+
+        // Restart: `bad` is remembered as refused, so `good` activates on the first tick.
+        let mut catalog = catalog(dir.path());
+        let mut backend = backend();
+        catalog.tick(&mut backend);
+        assert_eq!(catalog.active_generation(), Some(good.as_str()));
+    }
+
+    #[test]
+    fn active_payload_dir_helper_resolves_without_modifying_record() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(active_payload_dir(dir.path()), None);
+
+        let id = generation_id("a");
+        install(dir.path(), &id, &[]);
+
+        let mut catalog = catalog(dir.path());
+        let mut backend = backend();
+        catalog.tick(&mut backend);
+
+        let expected = dir.path().join("payloads").join(&id);
+        assert_eq!(catalog.active_payload_dir(), Some(expected.clone()));
+        assert_eq!(active_payload_dir(dir.path()), Some(expected));
+
+        // Corrupt/unsafe active id is rejected safely.
+        let record_path = dir.path().join("activation.json");
+        let unsafe_record = serde_json::json!({ "schema": 1, "active": "../escape" }).to_string();
+        fs::write(&record_path, &unsafe_record).unwrap();
+        assert_eq!(active_payload_dir(dir.path()), None);
+        assert_eq!(fs::read_to_string(&record_path).unwrap(), unsafe_record);
+    }
+
+    #[test]
+    fn corrupt_cached_library_re_extracts_once_before_refusing() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = generation_id("a");
+        install(dir.path(), &id, &[("spu", garbage_plugin_archive("spu"))]);
+
+        // Plant a present-but-truncated library in the committed payload dir.
+        let committed = dir.path().join("payloads").join(&id);
+        fs::create_dir_all(&committed).unwrap();
+        let lib_path = committed.join(format!("spu_playback{}", std::env::consts::DLL_SUFFIX));
+        fs::write(&lib_path, b"truncated").unwrap();
+
+        let mut catalog = catalog(dir.path());
+        let mut backend = backend();
+        catalog.tick(&mut backend);
+
+        // Even though the archive's library also fails dlopen, the cached
+        // truncated file must have been replaced by re-extracting the archive.
+        assert_eq!(fs::read(&lib_path).unwrap(), b"not a loadable library");
+        assert_eq!(
+            catalog.history().last().map(|e| e.what),
+            Some(EventKind::ProbeFailed)
+        );
+    }
+
+    #[test]
+    fn sole_refused_generation_is_not_retried_after_repair_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let only = generation_id("a");
+        install(dir.path(), &only, &[("spu", b"corrupt archive".to_vec())]);
+
+        {
+            let mut cat = catalog(dir.path());
+            let mut be = backend();
+            cat.tick(&mut be);
+            assert_eq!(cat.active_generation(), None);
+            assert_eq!(
+                cat.history().last().map(|e| e.what),
+                Some(EventKind::ExtractFailed)
+            );
+        }
+
+        // Restart: the failed generation is remembered as refused and skipped.
+        let mut cat2 = catalog(dir.path());
+        let mut be2 = backend();
+        cat2.tick(&mut be2);
+        assert_eq!(cat2.active_generation(), None);
+        assert_eq!(cat2.history().len(), 1);
     }
 }
