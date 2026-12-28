@@ -25,7 +25,7 @@ use payload::PayloadStore;
 use record::ActivationLog;
 
 pub use record::{Event, EventKind};
-pub use retrovert_updater::{ChannelConfig, StatusSnapshot, WorkerConfig};
+pub use retrovert_updater::{ChannelConfig, Phase, StatusSnapshot, WorkerConfig};
 
 /// The extracted payload directory for the generation recorded as active
 /// beneath `root`, when one is recorded, not refused or mid-attempt,

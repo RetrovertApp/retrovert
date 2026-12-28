@@ -9,6 +9,7 @@ members = [
     "crates/playlist",
     "crates/publish",
     "crates/tuf",
+    "crates/ui",
     "crates/updater",
 ]
 
@@ -18,6 +19,7 @@ repository = "https://github.com/RetrovertApp/retrovert"
 
 [workspace.dependencies]
 retrovert-host = { git = "https://github.com/RetrovertApp/retrovert_api.git", rev = "36e0f66fa61e83d0532e1cce1c34b37c9a111a5b" }
+retrovert-library = { path = "crates/library" }
 retrovert-player = { path = "crates/player" }
 retrovert-tuf = { path = "crates/tuf", version = "0.1.0" }
 retrovert-updater = { path = "crates/updater" }
