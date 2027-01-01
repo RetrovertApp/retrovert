@@ -174,6 +174,7 @@ enum WorkerCmd {
     SetVolume(f32),
     CheckUpdates,
     RequestStatus,
+    SetCaptureEnabled(bool),
     Quit,
 }
 
@@ -263,6 +264,12 @@ impl AudioRuntime {
     /// Requests a full [`RuntimeStatus`] callback on the observer.
     pub fn request_status(&self) {
         let _ = self.cmd_tx.send(WorkerCmd::RequestStatus);
+    }
+
+    /// Enables or disables visualization snapshot capture while keeping
+    /// `position_ms` observer updates active (no-op if `capture_interval` is `None`).
+    pub fn set_capture_enabled(&self, enabled: bool) {
+        let _ = self.cmd_tx.send(WorkerCmd::SetCaptureEnabled(enabled));
     }
 
     /// Returns `true` while the background audio worker thread is still alive.
@@ -394,6 +401,83 @@ fn snapshot_catalog(catalog: &PluginCatalog) -> CatalogSnapshot {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureTick<'a, S> {
+    NotDue,
+    Empty,
+    Captured(&'a S),
+}
+
+struct VizCaptureState<S = VizSnapshot> {
+    interval: Option<Duration>,
+    enabled: bool,
+    snapshot: Option<S>,
+    alloc_attempted: bool,
+    capture_failed: bool,
+    last_capture: Instant,
+}
+
+impl<S> VizCaptureState<S> {
+    fn new(interval: Option<Duration>) -> Self {
+        Self {
+            interval,
+            enabled: interval.is_some(),
+            snapshot: None,
+            alloc_attempted: false,
+            capture_failed: false,
+            last_capture: Instant::now(),
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        let next = enabled && self.interval.is_some();
+        if next && !self.enabled {
+            self.capture_failed = false;
+            if self.snapshot.is_none() {
+                self.alloc_attempted = false;
+            }
+        }
+        self.enabled = next;
+    }
+
+    fn reset(&mut self) {
+        self.snapshot = None;
+        self.alloc_attempted = false;
+        self.capture_failed = false;
+    }
+
+    fn capture_if_due<C>(
+        &mut self,
+        ctx: &mut C,
+        alloc: impl FnOnce(&C) -> Option<S>,
+        capture: impl FnOnce(&mut C, &mut S) -> Result<(), BackendError>,
+        warn: impl FnMut(String),
+    ) -> CaptureTick<'_, S> {
+        let Some(interval) = self.interval else {
+            return CaptureTick::NotDue;
+        };
+        if self.last_capture.elapsed() < interval {
+            return CaptureTick::NotDue;
+        }
+        self.last_capture = Instant::now();
+        if !self.enabled {
+            return CaptureTick::Empty;
+        }
+        if !self.alloc_attempted {
+            self.alloc_attempted = true;
+            self.snapshot = alloc(ctx);
+        }
+        let Some(snap) = self.snapshot.as_mut() else {
+            return CaptureTick::Empty;
+        };
+        if record_capture_result(capture(ctx, snap), &mut self.capture_failed, warn) {
+            CaptureTick::Captured(snap)
+        } else {
+            CaptureTick::Empty
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn worker_loop(
     config: &RuntimeConfig,
@@ -423,11 +507,9 @@ fn worker_loop(
         audio_device_error,
     });
 
-    let mut viz_snapshot: Option<VizSnapshot> = None;
-    let mut capture_failed = false;
+    let mut viz = VizCaptureState::new(config.capture_interval);
     let mut draining_finish = false;
     let mut pacer = Pacer::new();
-    let mut last_capture = Instant::now();
     let mut last_catalog_sync = Instant::now()
         .checked_sub(config.catalog_poll_interval)
         .unwrap_or_else(Instant::now);
@@ -470,16 +552,15 @@ fn worker_loop(
                     draining_finish = false;
                     clear_ring(&mut ring);
                     pacer.reset();
-                    viz_snapshot = mount_track(
+                    mount_track(
                         &mut backend,
                         catalog.as_mut(),
                         &mut observer,
                         req_id,
                         &path,
                         subsong,
-                        config.capture_interval.is_some(),
                     );
-                    capture_failed = false;
+                    viz.reset();
                 }
                 WorkerCmd::TogglePause => {
                     if let Some(playing) = backend.toggle_pause() {
@@ -494,7 +575,7 @@ fn worker_loop(
                 WorkerCmd::Stop => {
                     draining_finish = false;
                     backend.close();
-                    viz_snapshot = None;
+                    viz.reset();
                     clear_ring(&mut ring);
                     observer.on_stopped();
                 }
@@ -521,6 +602,9 @@ fn worker_loop(
                             .as_ref()
                             .map_or_else(Vec::new, |cat| cat.history().to_vec()),
                     });
+                }
+                WorkerCmd::SetCaptureEnabled(enabled) => {
+                    viz.set_enabled(enabled);
                 }
                 WorkerCmd::Quit => {
                     backend.close();
@@ -581,31 +665,33 @@ fn worker_loop(
                 Err(err) => {
                     clear_ring(&mut ring);
                     backend.close();
-                    viz_snapshot = None;
+                    viz.reset();
                     observer.on_decode_error(&err);
                 }
             }
 
             if backend.status() == PlaybackStatus::Finished {
                 backend.close();
-                viz_snapshot = None;
+                viz.reset();
                 let has_buffered = ring.as_ref().is_some_and(|p| !p.is_empty());
                 if has_buffered {
                     draining_finish = true;
                 } else {
                     observer.on_finished();
                 }
-            } else if let Some(interval) = config.capture_interval
-                && last_capture.elapsed() >= interval
-            {
-                last_capture = Instant::now();
-                let captured = viz_snapshot.as_mut().and_then(|snap| {
-                    record_capture_result(backend.capture(snap), &mut capture_failed, |msg| {
-                        log::warn!("{msg}");
-                    })
-                    .then_some(&*snap)
-                });
-                observer.on_capture(backend.position_ms(), captured);
+            } else {
+                match viz.capture_if_due(
+                    &mut backend,
+                    |b| allocate_viz_snapshot(b.visualization_layout()),
+                    PlaybackBackend::capture,
+                    |msg| log::warn!("{msg}"),
+                ) {
+                    CaptureTick::NotDue => {}
+                    CaptureTick::Empty => observer.on_capture(backend.position_ms(), None),
+                    CaptureTick::Captured(snap) => {
+                        observer.on_capture(backend.position_ms(), Some(snap));
+                    }
+                }
             }
         }
 
@@ -669,6 +755,16 @@ fn apply_seek(
     observer.on_seeked(ms, reached, backend.plugin_name());
 }
 
+fn allocate_viz_snapshot(layout: Option<&Arc<VizLayout>>) -> Option<VizSnapshot> {
+    layout.and_then(|layout| match layout.new_snapshot() {
+        Ok(snapshot) => Some(snapshot),
+        Err(err) => {
+            log::warn!("visualization snapshot allocation failed: {err}");
+            None
+        }
+    })
+}
+
 fn mount_track(
     backend: &mut PlayerBackend,
     catalog: Option<&mut PluginCatalog>,
@@ -676,8 +772,7 @@ fn mount_track(
     req_id: u64,
     path: &Path,
     subsong: u16,
-    allocate_snapshot: bool,
-) -> Option<VizSnapshot> {
+) {
     let (mount_result, active_generation) = if let Some(cat) = catalog {
         let res = cat.mount(backend, path, subsong);
         observer.on_catalog_updated(&snapshot_catalog(cat));
@@ -688,26 +783,13 @@ fn mount_track(
 
     if let Err(err) = mount_result {
         observer.on_mount_error(req_id, path, &err);
-        return None;
+        return;
     }
 
     let metadata = backend.probe_metadata(path).ok().flatten();
     let plugin_name = backend.plugin_name().to_owned();
     let media_extension = backend.media_extension().to_owned();
     let layout = backend.visualization_layout().cloned();
-    let snapshot = if allocate_snapshot {
-        layout
-            .as_ref()
-            .and_then(|layout| match layout.new_snapshot() {
-                Ok(snapshot) => Some(snapshot),
-                Err(err) => {
-                    log::warn!("visualization snapshot allocation failed: {err}");
-                    None
-                }
-            })
-    } else {
-        None
-    };
 
     observer.on_mounted(MountedTrack {
         req_id,
@@ -719,7 +801,6 @@ fn mount_track(
         layout,
         active_generation,
     });
-    snapshot
 }
 
 /// Renders enough frames from `backend` to keep `ring` filled up to
@@ -959,5 +1040,115 @@ mod tests {
             warnings.push(m);
         }));
         assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn viz_capture_state_gates_allocates_lazily_and_resets_failure() {
+        fn run_alloc_none<'a>(
+            s: &'a mut VizCaptureState<u32>,
+            ctx: &mut u8,
+            a: &mut usize,
+        ) -> CaptureTick<'a, u32> {
+            s.capture_if_due(
+                ctx,
+                |_| {
+                    *a += 1;
+                    None
+                },
+                |_, _| Ok(()),
+                |_| {},
+            )
+        }
+
+        let mut ctx = 0u8;
+        let mut disabled_forever = VizCaptureState::<u32>::new(None);
+        disabled_forever.set_enabled(true);
+        assert!(!disabled_forever.enabled);
+        assert_eq!(
+            disabled_forever.capture_if_due(&mut ctx, |_| Some(1), |_, _| Ok(()), |_| {}),
+            CaptureTick::NotDue
+        );
+
+        let mut state = VizCaptureState::<u32>::new(Some(Duration::ZERO));
+        let (mut allocs, mut captures, mut warnings) = (0usize, 0usize, Vec::new());
+        let fail_err = || {
+            Err(BackendError::Visualization(
+                retrovert_host::visualization::VisualizationError::DimensionLimit {
+                    dimension: "rows",
+                    actual: 128,
+                    limit: 64,
+                },
+            ))
+        };
+
+        // Disabled: no alloc, tick emits Empty so position updates still flow.
+        state.set_enabled(false);
+        state.reset();
+        let alloc_must_not_run = |_: &u8| panic!("must not allocate while disabled");
+        assert_eq!(
+            state.capture_if_due(&mut ctx, alloc_must_not_run, |_, _| Ok(()), |_| {}),
+            CaptureTick::Empty
+        );
+
+        // Failed alloc is not retried every frame while staying enabled, but retries on off/on.
+        state.set_enabled(true);
+        assert_eq!(
+            run_alloc_none(&mut state, &mut ctx, &mut allocs),
+            CaptureTick::Empty
+        );
+        assert_eq!(
+            run_alloc_none(&mut state, &mut ctx, &mut allocs),
+            CaptureTick::Empty
+        );
+        assert_eq!(allocs, 1);
+
+        state.set_enabled(false);
+        state.set_enabled(true);
+        assert_eq!(
+            state.capture_if_due(
+                &mut ctx,
+                |_| {
+                    allocs += 1;
+                    Some(42)
+                },
+                |_, snap| {
+                    captures += 1;
+                    *snap += 1;
+                    Ok(())
+                },
+                |m| warnings.push(m),
+            ),
+            CaptureTick::Captured(&43)
+        );
+        assert_eq!((allocs, captures), (2, 1));
+
+        // Capture error warns once; disable/re-enable resets capture_failed without reallocating.
+        for _ in 0..2 {
+            assert_eq!(
+                state.capture_if_due(
+                    &mut ctx,
+                    |_| Some(0),
+                    |_, _| fail_err(),
+                    |m| warnings.push(m)
+                ),
+                CaptureTick::Empty
+            );
+        }
+        assert_eq!(warnings.len(), 1);
+        state.set_enabled(false);
+        state.set_enabled(true);
+        assert_eq!(
+            state.capture_if_due(
+                &mut ctx,
+                |_| Some(0),
+                |_, _| fail_err(),
+                |m| warnings.push(m)
+            ),
+            CaptureTick::Empty
+        );
+        assert_eq!((allocs, warnings.len()), (2, 2));
+
+        state.reset();
+        assert!(state.snapshot.is_none() && !state.alloc_attempted && !state.capture_failed);
     }
 }

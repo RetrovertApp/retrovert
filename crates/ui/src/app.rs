@@ -14,7 +14,7 @@ use crate::font::UiFonts;
 use crate::model::{
     CoverArtKey, RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot, VoiceState,
 };
-use crate::player_session::{AudioSession, SharedAudioFrame, WorkerStatus};
+use crate::player_session::{AudioSession, CatalogStatus, SharedAudioFrame, WorkerStatus};
 use crate::services::HostServices;
 use crate::session::{SessionBridge, SessionCommand};
 use crate::theme::{Palette, apply_flowi_theme};
@@ -40,6 +40,7 @@ pub struct RetrovertUi {
     active_mount_req_id: u64,
     handled_finish_req_id: u64,
     last_dir: Option<PathBuf>,
+    last_capture_enabled: Option<bool>,
     // Declared before `host_services` so the view drops before its borrowed service vtables.
     transport_view: Option<TransportPluginView>,
     transport_owner_id: NonZeroU64,
@@ -73,6 +74,7 @@ impl RetrovertUi {
             active_mount_req_id: 0,
             handled_finish_req_id: 0,
             last_dir: std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Music")),
+            last_capture_enabled: None,
             transport_view,
             transport_owner_id: NonZeroU64::MIN,
             session_bridge: SessionBridge::new(),
@@ -172,32 +174,7 @@ impl RetrovertUi {
         self.host_services
             .prepare_frame(self.fonts.ui, self.fonts.mono, ui_palette, viewport_w);
 
-        if self.real_snapshot.is_some() {
-            let shared = self.audio.shared();
-            self.session_bridge.sync_status_from_audio(&shared);
-        } else {
-            let snap = self.demo.snapshot();
-            #[allow(clippy::cast_possible_truncation)]
-            let position_ms = (snap.elapsed_sec.max(0.0) * 1000.0) as i64;
-            let status = if snap.is_playing {
-                WorkerStatus::Playing
-            } else if snap.elapsed_sec > 0.0 {
-                WorkerStatus::Paused
-            } else {
-                WorkerStatus::Idle
-            };
-            let demo_frame = SharedAudioFrame {
-                status,
-                position_ms,
-                subsong: snap.subsong,
-                order: snap.order,
-                pattern: snap.pattern,
-                row: snap.row,
-                catalog: catalog.clone(),
-                ..SharedAudioFrame::default()
-            };
-            self.session_bridge.sync_status_from_audio(&demo_frame);
-        }
+        self.sync_session_bridge(&catalog);
 
         let mut commands: Vec<UiCommand> = Vec::new();
         {
@@ -241,11 +218,47 @@ impl RetrovertUi {
             );
         }
 
+        // Built-in `sleeve` reads traces directly in real mode until migrated to `RequestViz`.
+        let capture_needed = self.real_snapshot.is_some();
+        if self.last_capture_enabled != Some(capture_needed) {
+            self.last_capture_enabled = Some(capture_needed);
+            self.audio.set_capture_enabled(capture_needed);
+        }
+
         for cmd in self.session_bridge.drain_commands() {
             self.handle_session_command(cmd);
         }
         for cmd in commands {
             self.handle_command(cmd);
+        }
+    }
+
+    fn sync_session_bridge(&mut self, catalog: &CatalogStatus) {
+        if self.real_snapshot.is_some() {
+            let shared = self.audio.shared();
+            let _ = self.session_bridge.sync_for_demand(&shared);
+        } else {
+            let snap = self.demo.snapshot();
+            #[allow(clippy::cast_possible_truncation)]
+            let position_ms = (snap.elapsed_sec.max(0.0) * 1000.0) as i64;
+            let status = if snap.is_playing {
+                WorkerStatus::Playing
+            } else if snap.elapsed_sec > 0.0 {
+                WorkerStatus::Paused
+            } else {
+                WorkerStatus::Idle
+            };
+            let demo_frame = SharedAudioFrame {
+                status,
+                position_ms,
+                subsong: snap.subsong,
+                order: snap.order,
+                pattern: snap.pattern,
+                row: snap.row,
+                catalog: catalog.clone(),
+                ..SharedAudioFrame::default()
+            };
+            let _ = self.session_bridge.sync_for_demand(&demo_frame);
         }
     }
 

@@ -105,6 +105,8 @@ pub struct SharedAudioFrame {
     pub pattern: u8,
     /// Current tracker row index.
     pub row: u32,
+    /// Whether `traces` and `peaks` reflect a valid completed capture snapshot.
+    pub has_viz_snapshot: bool,
     /// Per-channel oscilloscope traces.
     pub traces: Vec<ScopeTrace>,
     /// Per-channel display labels.
@@ -139,6 +141,7 @@ impl Default for SharedAudioFrame {
             order: 0,
             pattern: 0,
             row: 0,
+            has_viz_snapshot: false,
             traces: Vec::new(),
             channel_names: Vec::new(),
             peaks: Vec::new(),
@@ -236,6 +239,13 @@ impl AudioSession {
         }
     }
 
+    /// Enables or disables visualization snapshot capture on the audio worker.
+    pub fn set_capture_enabled(&self, enabled: bool) {
+        if let Some(runtime) = &self.runtime {
+            runtime.set_capture_enabled(enabled);
+        }
+    }
+
     /// Returns a cloned snapshot of the current catalog status.
     #[must_use]
     pub fn catalog_status(&self) -> CatalogStatus {
@@ -309,6 +319,7 @@ impl RuntimeObserver for UiObserver {
         s.order = 0;
         s.pattern = 0;
         s.row = 0;
+        s.has_viz_snapshot = false;
         s.traces = (0..ch_count)
             .map(|_| ScopeTrace::new(SCOPE_CAPACITY))
             .collect();
@@ -325,6 +336,7 @@ impl RuntimeObserver for UiObserver {
         let mut s = lock_unpoison(&self.shared);
         s.mount_req_id = req_id;
         s.status = WorkerStatus::Error;
+        s.has_viz_snapshot = false;
         s.track_meta = None;
         let source_desc = if s.catalog.store_enabled {
             match &s.catalog.active_generation {
@@ -362,6 +374,7 @@ impl RuntimeObserver for UiObserver {
         s.order = 0;
         s.pattern = 0;
         s.row = 0;
+        s.has_viz_snapshot = false;
         s.error = None;
         for trace in &mut s.traces {
             trace.fill(&[]);
@@ -377,13 +390,16 @@ impl RuntimeObserver for UiObserver {
 
     fn on_finished(&mut self) {
         self.viz = None;
-        lock_unpoison(&self.shared).status = WorkerStatus::Finished;
+        let mut s = lock_unpoison(&self.shared);
+        s.status = WorkerStatus::Finished;
+        s.has_viz_snapshot = false;
     }
 
     fn on_decode_error(&mut self, err: &BackendError) {
         self.viz = None;
         let mut s = lock_unpoison(&self.shared);
         s.status = WorkerStatus::Error;
+        s.has_viz_snapshot = false;
         s.error = Some(format!("decode error: {err}"));
     }
 
@@ -393,6 +409,7 @@ impl RuntimeObserver for UiObserver {
             let levels = viz.vu.levels();
             let mut s = lock_unpoison(&self.shared);
             s.position_ms = position_ms.unwrap_or(s.position_ms);
+            s.has_viz_snapshot = true;
             if let Some(tp) = snap.position {
                 s.order = u8::try_from(tp.order).unwrap_or(u8::MAX);
                 s.pattern = u8::try_from(tp.pattern).unwrap_or(u8::MAX);
@@ -407,8 +424,12 @@ impl RuntimeObserver for UiObserver {
                     *peak = levels.get(ch).copied().unwrap_or(0.0);
                 }
             }
-        } else if let Some(pos) = position_ms {
-            lock_unpoison(&self.shared).position_ms = pos;
+        } else {
+            let mut s = lock_unpoison(&self.shared);
+            s.has_viz_snapshot = false;
+            if let Some(pos) = position_ms {
+                s.position_ms = pos;
+            }
         }
     }
 
@@ -548,4 +569,37 @@ fn text_tag<'a>(metadata: &'a TrackMetadata, key: &str) -> Option<&'a str> {
 fn padded_str(bytes: &[u8]) -> &str {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_observer_clears_has_viz_snapshot_and_updates_position() {
+        let shared = Arc::new(Mutex::new(SharedAudioFrame {
+            has_viz_snapshot: true,
+            position_ms: 100,
+            ..SharedAudioFrame::default()
+        }));
+        let mut observer = UiObserver {
+            shared: Arc::clone(&shared),
+            viz: None,
+        };
+
+        observer.on_capture(Some(250), None);
+        {
+            let s = lock_unpoison(&shared);
+            assert!(!s.has_viz_snapshot);
+            assert_eq!(s.position_ms, 250);
+        }
+
+        lock_unpoison(&shared).has_viz_snapshot = true;
+        observer.on_stopped();
+        assert!(!lock_unpoison(&shared).has_viz_snapshot);
+
+        lock_unpoison(&shared).has_viz_snapshot = true;
+        observer.on_finished();
+        assert!(!lock_unpoison(&shared).has_viz_snapshot);
+    }
 }

@@ -78,6 +78,14 @@ command CheckCatalogUpdates {}
 /// Requests a full playback and catalog status snapshot.
 command RequestStatus {}
 
+/// Requests visualization (`VizFrame`) data for the next frame.
+///
+/// Acts as a coalesced per-frame lease: any number of views may send it in a
+/// frame to keep `VizFrame` serialization active without duplicating work.
+/// Views that stop sending it automatically release their demand.
+/// (Worker-side capture will follow the same lease once built-in scopes migrate.)
+command RequestViz {}
+
 /// Emitted once after the audio worker and plugin catalog initialize.
 event RuntimeInitialized {
     store_enabled: bool,
@@ -124,7 +132,8 @@ event CatalogUpdated {
     last_error: str,
 }
 
-/// Emitted at visualization cadence with per-channel scope and peak data.
+/// Published once per UI frame while playing with a valid capture snapshot,
+/// only when at least one view sent `RequestViz` during the previous frame.
 event VizFrame {
     position_ms: i64,
     order: u8,
