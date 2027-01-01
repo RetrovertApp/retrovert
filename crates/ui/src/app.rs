@@ -3,26 +3,34 @@ use std::path::{Path, PathBuf};
 
 use flowi::{LayoutConfig, LayoutDirection, LayoutSizing, UiInput, grow};
 use playlist_engine::{Engine as PlaylistEngine, ItemId, ItemSpec, Mode, PlaylistId};
-use retrovert_present::ScopeTrace;
 use retrovert_ui_service::{AMBER_PALETTE, DARK_PALETTE};
-use retrovert_view_api::Services;
+use retrovert_view_api::{Services, View};
 
 use crate::assets::CoverAssets;
 use crate::demo::DemoSession;
 use crate::file_dialog::PendingFileDialog;
 use crate::font::UiFonts;
-use crate::model::{
-    CoverArtKey, RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot, VoiceState,
-};
+use crate::model::{CoverArtKey, RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot};
 use crate::player_session::{AudioSession, CatalogStatus, SharedAudioFrame, WorkerStatus};
 use crate::services::HostServices;
 use crate::session::{SessionBridge, SessionCommand};
 use crate::theme::{Palette, apply_flowi_theme};
+use crate::views::scopes_plugin::ScopesPluginView;
 use crate::views::transport_plugin::TransportPluginView;
 use crate::views::{chrome, container_auto, sleeve};
 
-const MAX_DISPLAY_VOICES: usize = 4;
-const SCOPE_POINTS: usize = 256;
+struct MountedView<V> {
+    view: V,
+    owner_id: NonZeroU64,
+}
+
+impl<V: View> MountedView<V> {
+    fn run(&mut self, host_services: &HostServices, bridge: &mut SessionBridge) {
+        host_services.begin_view();
+        bridge.run_view(&mut self.view, self.owner_id);
+        host_services.end_view();
+    }
+}
 
 /// Interactive Retrovert desktop UI driven by `flowi`, `playlist-engine`, and [`AudioSession`].
 pub struct RetrovertUi {
@@ -41,9 +49,9 @@ pub struct RetrovertUi {
     handled_finish_req_id: u64,
     last_dir: Option<PathBuf>,
     last_capture_enabled: Option<bool>,
-    // Declared before `host_services` so the view drops before its borrowed service vtables.
-    transport_view: Option<TransportPluginView>,
-    transport_owner_id: NonZeroU64,
+    // Declared before `host_services` so plugin views drop before their borrowed service vtables.
+    scopes_view: Option<MountedView<ScopesPluginView>>,
+    transport_view: Option<MountedView<TransportPluginView>>,
     session_bridge: SessionBridge,
     host_services: HostServices,
 }
@@ -58,7 +66,15 @@ impl RetrovertUi {
         initial_files: Vec<PathBuf>,
     ) -> Self {
         let host_services = HostServices::new();
-        let transport_view = create_transport_view(&host_services);
+        let scopes_view = NonZeroU64::new(2).and_then(|owner_id| {
+            create_view(&host_services, ScopesPluginView::create)
+                .map(|view| MountedView { view, owner_id })
+        });
+        let transport_view =
+            create_view(&host_services, TransportPluginView::create).map(|view| MountedView {
+                view,
+                owner_id: NonZeroU64::MIN,
+            });
         let mut ui = Self {
             demo: DemoSession::new(),
             playlist_engine: PlaylistEngine::new(),
@@ -75,8 +91,8 @@ impl RetrovertUi {
             handled_finish_req_id: 0,
             last_dir: std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Music")),
             last_capture_enabled: None,
+            scopes_view,
             transport_view,
-            transport_owner_id: NonZeroU64::MIN,
             session_bridge: SessionBridge::new(),
             host_services,
         };
@@ -136,7 +152,7 @@ impl RetrovertUi {
                 muted: demo_ref.muted,
                 theme: demo_ref.theme,
                 layout: demo_ref.layout,
-                voices: make_empty_voices(3),
+                voices: Vec::new(),
                 waveform_bars: demo_ref.waveform_bars.clone(),
                 status_message: None,
             });
@@ -201,11 +217,14 @@ impl RetrovertUi {
                         &self.fonts,
                         &self.assets,
                         &mut commands,
+                        || {
+                            if let Some(view) = self.scopes_view.as_mut() {
+                                view.run(&self.host_services, &mut self.session_bridge);
+                            }
+                        },
                     );
                     if let Some(view) = self.transport_view.as_mut() {
-                        self.host_services.begin_view();
-                        self.session_bridge.run_view(view, self.transport_owner_id);
-                        self.host_services.end_view();
+                        view.run(&self.host_services, &mut self.session_bridge);
                     }
                     chrome::draw_transport_bar(
                         snap,
@@ -218,8 +237,10 @@ impl RetrovertUi {
             );
         }
 
-        // Built-in `sleeve` reads traces directly in real mode until migrated to `RequestViz`.
-        let capture_needed = self.real_snapshot.is_some();
+        let capture_needed = capture_enabled(
+            self.real_snapshot.is_some(),
+            self.session_bridge.viz_demanded(),
+        );
         if self.last_capture_enabled != Some(capture_needed) {
             self.last_capture_enabled = Some(capture_needed);
             self.audio.set_capture_enabled(capture_needed);
@@ -236,7 +257,12 @@ impl RetrovertUi {
     fn sync_session_bridge(&mut self, catalog: &CatalogStatus) {
         if self.real_snapshot.is_some() {
             let shared = self.audio.shared();
-            let _ = self.session_bridge.sync_for_demand(&shared);
+            if self.active_mount_req_id != 0 && shared.mount_req_id != self.active_mount_req_id {
+                self.session_bridge.reset_viz_for_mount();
+                self.session_bridge.sync_status_from_audio(&shared);
+            } else {
+                let _ = self.session_bridge.sync_for_demand(&shared);
+            }
         } else {
             let snap = self.demo.snapshot();
             #[allow(clippy::cast_possible_truncation)]
@@ -258,7 +284,9 @@ impl RetrovertUi {
                 catalog: catalog.clone(),
                 ..SharedAudioFrame::default()
             };
-            let _ = self.session_bridge.sync_for_demand(&demo_frame);
+            let _ = self
+                .session_bridge
+                .sync_demo_for_demand(&demo_frame, &snap.voices);
         }
     }
 
@@ -467,16 +495,6 @@ impl RetrovertUi {
             UiCommand::ToggleShuffle => snap.shuffle = !snap.shuffle,
             UiCommand::ToggleFavorite => snap.favorite = !snap.favorite,
             UiCommand::ToggleLpFilter => snap.lp_filter = !snap.lp_filter,
-            UiCommand::ToggleVoiceMute(idx) => {
-                if let Some(v) = snap.voices.get_mut(idx) {
-                    v.muted = !v.muted;
-                }
-            }
-            UiCommand::ToggleVoiceSolo(idx) => {
-                if let Some(v) = snap.voices.get_mut(idx) {
-                    v.solo = !v.solo;
-                }
-            }
             UiCommand::SetTheme(theme) => snap.theme = theme,
             UiCommand::SetLayout(layout) => snap.layout = layout,
             _ => {}
@@ -543,36 +561,6 @@ impl RetrovertUi {
                     updated_item_fields =
                         Some((meta.title.clone(), meta.artist.clone(), duration_ms));
                 }
-                let display_count = shared.traces.len().clamp(1, MAX_DISPLAY_VOICES);
-                snap.voices = (0..display_count)
-                    .map(|i| {
-                        let label = shared
-                            .channel_names
-                            .get(i)
-                            .filter(|s| !s.is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| format!("Channel {}", i + 1));
-                        VoiceState {
-                            index: i,
-                            label,
-                            note: "---".to_owned(),
-                            freq_hz: 0,
-                            peak: 0.0,
-                            muted: false,
-                            solo: false,
-                            trace: ScopeTrace::new(SCOPE_POINTS),
-                        }
-                    })
-                    .collect();
-            }
-
-            for (i, voice) in snap.voices.iter_mut().enumerate() {
-                if let Some(src) = shared.traces.get(i) {
-                    voice.trace.copy_from(src);
-                }
-                if let Some(&peak) = shared.peaks.get(i) {
-                    voice.peak = peak;
-                }
             }
 
             if shared.status == WorkerStatus::Finished
@@ -612,6 +600,10 @@ impl RetrovertUi {
     }
 }
 
+const fn capture_enabled(real_mode: bool, viz_demanded: bool) -> bool {
+    real_mode && viz_demanded
+}
+
 fn playlist_mode_for(repeat: RepeatMode) -> Mode {
     match repeat {
         RepeatMode::All => Mode::Loop,
@@ -620,12 +612,15 @@ fn playlist_mode_for(repeat: RepeatMode) -> Mode {
 }
 
 #[allow(unsafe_code)]
-fn create_transport_view(host_services: &HostServices) -> Option<TransportPluginView> {
+fn create_view<V>(
+    host_services: &HostServices,
+    ctor: impl FnOnce(&Services<'_>) -> Option<V>,
+) -> Option<V> {
     host_services.with_get_service(|get_service, ptr| {
         // SAFETY: `get_service` and `ptr` stay valid until `host_services` is dropped, and
-        // `transport_view` is declared before `host_services` in `RetrovertUi` so it drops first.
+        // plugin views are declared before `host_services` in `RetrovertUi` so they drop first.
         let services = unsafe { Services::new(Some(get_service), ptr) };
-        TransportPluginView::create(&services)
+        ctor(&services)
     })
 }
 
@@ -710,24 +705,17 @@ fn stub_track_meta(path: &Path) -> TrackMeta {
     }
 }
 
-fn make_empty_voices(count: usize) -> Vec<VoiceState> {
-    (0..count)
-        .map(|i| VoiceState {
-            index: i,
-            label: format!("Channel {}", i + 1),
-            note: "---".to_owned(),
-            freq_hz: 0,
-            peak: 0.0,
-            muted: false,
-            solo: false,
-            trace: ScopeTrace::new(SCOPE_POINTS),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_enabled_requires_real_mode_and_active_viz_demand() {
+        assert!(!capture_enabled(false, false));
+        assert!(!capture_enabled(false, true));
+        assert!(!capture_enabled(true, false));
+        assert!(capture_enabled(true, true));
+    }
 
     #[test]
     fn playlist_mode_maps_repeat_modes() {

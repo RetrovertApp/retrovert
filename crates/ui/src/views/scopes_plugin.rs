@@ -1,0 +1,689 @@
+//! Oscilloscope and VU peak view implemented purely against `retrovert-view-api`,
+//! `retrovert-messages`, and `retrovert-ui-service` (zero direct `flowi` or `AudioSession`
+//! dependency).
+
+use retrovert_messages::{RequestViz, ScopeChannelView, VizFrame};
+use retrovert_ui_service::{
+    UiAxisLine, UiBundle, UiCanvasConfig, UiContainerConfig, UiFontRole, UiLayoutDirection,
+    UiPalette, UiPanelConfig, UiPoint, UiRect, UiSizeMode, UiStroke, UiTextConfig,
+};
+use retrovert_view_api::{Services, View, ViewSession};
+
+const MAX_VISIBLE_VOICES: usize = 4;
+const SCOPES_ROW_HEIGHT: f32 = 248.0;
+const FALLBACK_SCOPE_W: f32 = 260.0;
+const FALLBACK_SCOPE_H: f32 = 160.0;
+const PEAK_BAR_W: f32 = 42.0;
+const PEAK_BAR_H: f32 = 6.0;
+const GRID_DIVISIONS: u8 = 4;
+
+/// Multi-channel oscilloscope and peak meter row driven solely by `RequestViz` and `VizFrame`.
+pub struct ScopesPluginView {
+    ui: UiBundle,
+    points: Vec<UiPoint>,
+}
+
+impl ScopesPluginView {
+    /// Creates a new scopes view instance using host-provided UI services.
+    #[must_use]
+    pub fn create(services: &Services<'_>) -> Option<Self> {
+        Some(Self {
+            ui: UiBundle::from_services(services)?,
+            points: Vec::new(),
+        })
+    }
+
+    fn draw_empty_state(ctx: &retrovert_ui_service::UiContext<'_>) {
+        ctx.core.panel(
+            UiPanelConfig {
+                direction: UiLayoutDirection::Column as u32,
+                width_mode: UiSizeMode::Grow as u32,
+                height_mode: UiSizeMode::Fixed as u32,
+                height: SCOPES_ROW_HEIGHT,
+                padding: 12.0,
+                gap: 8.0,
+                bg_rgba: ctx.palette.surface_elevated,
+                border_rgba: ctx.palette.border,
+                corner_radius: 8.0,
+                ..UiPanelConfig::default()
+            },
+            || {
+                ctx.core.text_styled_with(
+                    "SCOPES",
+                    UiTextConfig {
+                        color_rgba: ctx.palette.accent,
+                        font_size: 11.0,
+                        letter_spacing: 1.0,
+                        font_role: UiFontRole::Mono as u32,
+                        elide: false,
+                    },
+                );
+                ctx.core
+                    .text_colored("Waiting for audio scopes...", ctx.palette.text_secondary);
+            },
+        );
+    }
+
+    fn draw_card_header(
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        idx: usize,
+        name: &str,
+        color: u32,
+    ) {
+        ctx.core.row(
+            UiContainerConfig {
+                gap: 8.0,
+                padding: 0.0,
+            },
+            || {
+                let title = format!("VOICE {}", idx + 1);
+                ctx.core.text_styled_with(
+                    &title,
+                    UiTextConfig {
+                        color_rgba: color,
+                        font_size: 11.0,
+                        letter_spacing: 1.0,
+                        font_role: UiFontRole::Mono as u32,
+                        elide: false,
+                    },
+                );
+                if !name.is_empty() {
+                    ctx.core.text_styled_with(
+                        name,
+                        UiTextConfig {
+                            color_rgba: ctx.palette.text_secondary,
+                            font_size: 11.0,
+                            letter_spacing: 0.0,
+                            font_role: UiFontRole::Ui as u32,
+                            elide: true,
+                        },
+                    );
+                }
+                ctx.core.flex_spacer();
+            },
+        );
+    }
+
+    fn draw_card_footer(ctx: &retrovert_ui_service::UiContext<'_>, idx: usize, clamped_peak: f32) {
+        let peak_id = format!("voice_peak_{idx}");
+        ctx.core.row(
+            UiContainerConfig {
+                gap: 8.0,
+                padding: 0.0,
+            },
+            || {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let pct = (clamped_peak * 100.0).round() as u32;
+                let peak_label = format!("PEAK {pct:>3}%");
+                ctx.core.text_styled_with(
+                    &peak_label,
+                    UiTextConfig {
+                        color_rgba: ctx.palette.text_secondary,
+                        font_size: 10.0,
+                        letter_spacing: 0.0,
+                        font_role: UiFontRole::Mono as u32,
+                        elide: false,
+                    },
+                );
+                ctx.core.flex_spacer();
+                ctx.canvas.canvas(
+                    peak_id.as_str(),
+                    UiCanvasConfig {
+                        width: PEAK_BAR_W,
+                        height: PEAK_BAR_H,
+                        bg_rgba: 0,
+                    },
+                    |_| {
+                        ctx.canvas.fill_rect(
+                            UiRect {
+                                x: 0.0,
+                                y: 1.0,
+                                w: PEAK_BAR_W,
+                                h: 4.0,
+                            },
+                            ctx.palette.border,
+                        );
+                        if clamped_peak > 0.01 {
+                            let lit = (PEAK_BAR_W * clamped_peak).max(2.0);
+                            ctx.canvas.fill_rect(
+                                UiRect {
+                                    x: 0.0,
+                                    y: 1.0,
+                                    w: lit,
+                                    h: 4.0,
+                                },
+                                peak_meter_color(&ctx.palette, clamped_peak),
+                            );
+                        }
+                    },
+                );
+            },
+        );
+    }
+
+    fn draw_voice_card(
+        &mut self,
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        idx: usize,
+        channel: ScopeChannelView<'_>,
+    ) {
+        let color = voice_color(&ctx.palette, idx);
+        let scope_id = format!("voice_scope_{idx}");
+        let peak = channel.peak();
+        let clamped_peak = if peak.is_finite() {
+            peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        ctx.core.panel(
+            UiPanelConfig {
+                direction: UiLayoutDirection::Column as u32,
+                width_mode: UiSizeMode::Grow as u32,
+                height_mode: UiSizeMode::Grow as u32,
+                padding: 12.0,
+                gap: 8.0,
+                bg_rgba: ctx.palette.surface_elevated,
+                border_rgba: ctx.palette.border,
+                corner_radius: 8.0,
+                ..UiPanelConfig::default()
+            },
+            || {
+                Self::draw_card_header(ctx, idx, channel.name(), color);
+
+                ctx.canvas.canvas(
+                    scope_id.as_str(),
+                    UiCanvasConfig {
+                        width: 0.0,
+                        height: 0.0,
+                        bg_rgba: 0,
+                    },
+                    |input| {
+                        let w = if input.width > 1.0 {
+                            input.width
+                        } else {
+                            FALLBACK_SCOPE_W
+                        };
+                        let h = if input.height > 1.0 {
+                            input.height
+                        } else {
+                            FALLBACK_SCOPE_H
+                        };
+                        self.draw_scope_trace(ctx, &channel, w, h, color);
+                    },
+                );
+
+                Self::draw_card_footer(ctx, idx, clamped_peak);
+            },
+        );
+    }
+
+    fn draw_scope_trace(
+        &mut self,
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        channel: &ScopeChannelView<'_>,
+        w: f32,
+        h: f32,
+        color: u32,
+    ) {
+        let grid = ctx.palette.scope_grid;
+        for i in 1_u8..GRID_DIVISIONS {
+            let ratio = f32::from(i) / f32::from(GRID_DIVISIONS);
+            ctx.canvas.vline(UiAxisLine {
+                x: w * ratio,
+                y: 0.0,
+                length: h,
+                color_rgba: grid,
+            });
+            ctx.canvas.hline(UiAxisLine {
+                x: 0.0,
+                y: h * ratio,
+                length: w,
+                color_rgba: grid,
+            });
+        }
+
+        let mid_y = h * 0.5;
+        let amp = (h * 0.42).max(1.0);
+        let samples = channel.samples();
+        let len = samples.len();
+        if len < 2 {
+            ctx.canvas.hline(UiAxisLine {
+                x: 0.0,
+                y: mid_y,
+                length: w,
+                color_rgba: color,
+            });
+            return;
+        }
+
+        self.points.clear();
+        self.points.reserve(len);
+        #[allow(clippy::cast_precision_loss)]
+        let denom = (len - 1) as f32;
+        for i in 0..len {
+            let raw = samples.get(i).unwrap_or(0.0);
+            let sample = if raw.is_finite() {
+                raw.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let x = (i as f32 / denom) * w;
+            self.points.push(UiPoint {
+                x,
+                y: mid_y - sample * amp,
+            });
+        }
+
+        ctx.canvas.polyline(
+            &self.points,
+            UiStroke {
+                width: 1.8,
+                color_rgba: color,
+            },
+        );
+    }
+}
+
+impl View for ScopesPluginView {
+    fn update(&mut self, session: &ViewSession<'_>) {
+        // Renew the per-frame visualization lease while this view is rendered.
+        session.send::<RequestViz>(|b| {
+            RequestViz::write(b);
+        });
+
+        let ctx = self.ui.borrow(session);
+        let viz = session.latest::<VizFrame>();
+        let channel_count = viz
+            .as_ref()
+            .map_or(0, |frame| frame.channels().len().min(MAX_VISIBLE_VOICES));
+
+        if let Some(frame) = viz.filter(|_| channel_count > 0) {
+            ctx.core.panel(
+                UiPanelConfig {
+                    direction: UiLayoutDirection::Row as u32,
+                    width_mode: UiSizeMode::Grow as u32,
+                    height_mode: UiSizeMode::Fixed as u32,
+                    height: SCOPES_ROW_HEIGHT,
+                    gap: 12.0,
+                    padding: 0.0,
+                    ..UiPanelConfig::default()
+                },
+                || {
+                    let channels = frame.channels();
+                    for idx in 0..channel_count {
+                        if let Some(ch) = channels.get(idx) {
+                            self.draw_voice_card(&ctx, idx, ch);
+                        }
+                    }
+                },
+            );
+        } else {
+            Self::draw_empty_state(&ctx);
+        }
+    }
+}
+
+const fn voice_color(palette: &UiPalette, index: usize) -> u32 {
+    let colors = [
+        palette.scope_trace,
+        palette.border_focus,
+        palette.accent,
+        palette.text_primary,
+    ];
+    colors[index % colors.len()]
+}
+
+const fn peak_meter_color(palette: &UiPalette, peak: f32) -> u32 {
+    if peak >= 0.9 {
+        palette.meter_clip
+    } else if peak >= 0.7 {
+        palette.meter_warn
+    } else {
+        palette.meter_ok
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests {
+    use super::*;
+    use crate::player_session::{SharedAudioFrame, WorkerStatus};
+    use crate::services::HostServices;
+    use crate::session::SessionBridge;
+    use retrovert_present::ScopeTrace;
+    use retrovert_ui_service::host::{
+        UiCanvasAdapter, UiCanvasHost, UiCanvasPolicy, UiCoreAdapter, UiCoreHost, UiCorePolicy,
+    };
+    use retrovert_ui_service::sys::{
+        UiCanvas, UiCanvasInput, UiCore, UiFilePickerResult, UiRgbaImageDesc, UiScrollAreaConfig,
+        UiSignal,
+    };
+    use retrovert_ui_service::{DARK_PALETTE, ServiceVtable, UiOverlayDrawerConfig};
+    use retrovert_view_api::ffi::RvGetService;
+    use std::cell::RefCell;
+    use std::ffi::{CStr, c_char, c_void};
+    use std::num::NonZeroU64;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct RecordedDraw {
+        texts: Vec<String>,
+        polylines: Vec<Vec<(f32, f32)>>,
+        hlines: usize,
+        vlines: usize,
+        fill_rects: Vec<(f32, f32)>,
+        canvas_ids: Vec<String>,
+    }
+
+    struct RecordingCore(Rc<RefCell<RecordedDraw>>);
+    struct RecordingCanvas(Rc<RefCell<RecordedDraw>>);
+    struct NoopPolicy;
+
+    impl UiCorePolicy for NoopPolicy {
+        fn allow_call(&mut self, _: &'static str) -> bool {
+            true
+        }
+        fn on_panic(&mut self, slot: &'static str) {
+            panic!("UiCore::{slot} panicked");
+        }
+    }
+    impl UiCanvasPolicy for NoopPolicy {
+        fn allow_call(&mut self, _: &'static str) -> bool {
+            true
+        }
+        fn on_panic(&mut self, slot: &'static str) {
+            panic!("UiCanvas::{slot} panicked");
+        }
+    }
+
+    impl UiCoreHost for RecordingCore {
+        fn text(&mut self, t: &str) {
+            self.0.borrow_mut().texts.push(t.to_owned());
+        }
+        fn text_colored(&mut self, t: &str, _: u32) {
+            self.0.borrow_mut().texts.push(t.to_owned());
+        }
+        fn text_styled(&mut self, t: &str, _: UiTextConfig) {
+            self.0.borrow_mut().texts.push(t.to_owned());
+        }
+        fn text_mono_colored(&mut self, t: &str, _: u32) {
+            self.0.borrow_mut().texts.push(t.to_owned());
+        }
+        fn button(&mut self, _: &str) -> UiSignal {
+            UiSignal::default()
+        }
+        fn button_toggle(&mut self, _: &str, _: bool) -> UiSignal {
+            UiSignal::default()
+        }
+        fn begin_row(&mut self, _: UiContainerConfig) {}
+        fn end_row(&mut self) {}
+        fn begin_column(&mut self, _: UiContainerConfig) {}
+        fn end_column(&mut self) {}
+        fn begin_panel(&mut self, _: UiPanelConfig) {}
+        fn end_panel(&mut self) {}
+        fn begin_scroll_area(&mut self, _: UiScrollAreaConfig) {}
+        fn end_scroll_area(&mut self) {}
+        fn begin_overlay_drawer(&mut self, _: UiOverlayDrawerConfig) {}
+        fn end_overlay_drawer(&mut self) {}
+        fn spacer(&mut self) {}
+        fn flex_spacer(&mut self) {}
+        fn separator(&mut self) {}
+        fn palette(&mut self) -> UiPalette {
+            DARK_PALETTE
+        }
+        fn content_width(&mut self) -> f32 {
+            1000.0
+        }
+        fn set_clipboard_text(&mut self, _: &str) -> bool {
+            false
+        }
+        fn key_modifiers(&mut self) -> u32 {
+            0
+        }
+        fn request_file_picker(&mut self, _: &str) -> u64 {
+            0
+        }
+        unsafe fn poll_file_picker(&mut self, _: u64, _: *mut u8, _: u64) -> UiFilePickerResult {
+            UiFilePickerResult::default()
+        }
+        fn push_id(&mut self, _: &str) {}
+        fn push_id_index(&mut self, _: &str, _: u32) {}
+        fn pop_id(&mut self) {}
+        fn button_named(&mut self, _: &str, _: &str) -> UiSignal {
+            UiSignal::default()
+        }
+        fn button_toggle_named(&mut self, _: &str, _: &str, _: bool) -> UiSignal {
+            UiSignal::default()
+        }
+    }
+
+    impl UiCanvasHost for RecordingCanvas {
+        fn begin_canvas(&mut self, id: &str, config: UiCanvasConfig) -> UiCanvasInput {
+            self.0.borrow_mut().canvas_ids.push(id.to_owned());
+            UiCanvasInput {
+                width: config.width,
+                height: config.height,
+                ..UiCanvasInput::default()
+            }
+        }
+        fn end_canvas(&mut self) {}
+        fn fill_rect(&mut self, rect: UiRect, _: u32) {
+            self.0.borrow_mut().fill_rects.push((rect.w, rect.h));
+        }
+        fn stroke_rect(&mut self, _: UiRect, _: UiStroke) {}
+        fn hline(&mut self, _: UiAxisLine) {
+            self.0.borrow_mut().hlines += 1;
+        }
+        fn vline(&mut self, _: UiAxisLine) {
+            self.0.borrow_mut().vlines += 1;
+        }
+        unsafe fn polyline(&mut self, points: *const UiPoint, len: u32, _: UiStroke) {
+            let pts = if points.is_null() || len == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: caller guarantees `points` points to `len` initialized `UiPoint` items.
+                unsafe { std::slice::from_raw_parts(points, len as usize) }
+                    .iter()
+                    .map(|p| (p.x, p.y))
+                    .collect()
+            };
+            self.0.borrow_mut().polylines.push(pts);
+        }
+        unsafe fn blit_rgba(&mut self, _: UiRgbaImageDesc, _: *const u8, _: u32) {}
+        unsafe fn blit_rgba_at(
+            &mut self,
+            _: UiRgbaImageDesc,
+            _: f32,
+            _: f32,
+            _: *const u8,
+            _: u32,
+        ) {
+        }
+    }
+
+    struct RecordingHost {
+        core: UiCore,
+        canvas: UiCanvas,
+        fallback_get: RvGetService,
+        fallback_ctx: *mut c_void,
+    }
+
+    /// # Safety
+    /// `host` must be non-null and point to a live, aligned [`RecordingHost`] whose `fallback_get`
+    /// and `fallback_ctx` remain valid for the call, and `name` must be non-null and point to a
+    /// valid NUL-terminated C string.
+    unsafe extern "C" fn lookup_recording(host: *mut c_void, name: *const c_char) -> *const c_void {
+        // SAFETY: `host` points to `RecordingHost` and `name` is a NUL-terminated C string.
+        let (rec, requested) = unsafe { (&*host.cast::<RecordingHost>(), CStr::from_ptr(name)) };
+        if requested == <UiCore as ServiceVtable>::SERVICE_NAME {
+            std::ptr::from_ref(&rec.core).cast()
+        } else if requested == <UiCanvas as ServiceVtable>::SERVICE_NAME {
+            std::ptr::from_ref(&rec.canvas).cast()
+        } else {
+            // SAFETY: delegates other service lookups to the live `HostServices`.
+            unsafe { (rec.fallback_get)(rec.fallback_ctx, name) }
+        }
+    }
+
+    #[test]
+    fn scopes_plugin_view_acquires_all_ui_services() {
+        let host = HostServices::new();
+        let view = host.with_get_service(|get_service, ptr| {
+            // SAFETY: `get_service` and `ptr` stay valid until `host` is dropped.
+            let services = unsafe { Services::new(Some(get_service), ptr) };
+            ScopesPluginView::create(&services)
+        });
+        assert!(view.is_some());
+    }
+
+    #[test]
+    fn scopes_plugin_view_requests_viz_and_renders_empty_and_populated_frames() {
+        let host = HostServices::new();
+        let log = Rc::new(RefCell::new(RecordedDraw::default()));
+        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
+        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
+
+        host.with_get_service(|fallback_get, fallback_ctx| {
+            // SAFETY: adapters live for the entire closure.
+            let mut rec = unsafe {
+                RecordingHost {
+                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
+                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
+                    fallback_get,
+                    fallback_ctx,
+                }
+            };
+            // SAFETY: `rec` and `host` stay live until `view` drops.
+            let services = unsafe { Services::new(Some(lookup_recording), (&raw mut rec).cast()) };
+            let Some(mut view) = ScopesPluginView::create(&services) else {
+                panic!("ScopesPluginView::create returned None");
+            };
+
+            let owner = NonZeroU64::new(2).unwrap_or(NonZeroU64::MIN);
+            let mut session = SessionBridge::new();
+
+            // Frame 1: no VizFrame published yet -> empty state + RequestViz sent.
+            session.run_view(&mut view, owner);
+            assert!(session.viz_demanded());
+            {
+                let drawn = log.borrow();
+                assert!(
+                    drawn
+                        .texts
+                        .iter()
+                        .any(|t| t == "Waiting for audio scopes...")
+                );
+                assert_eq!(drawn.polylines.len(), 0);
+            }
+
+            // Frame 2: publish 6 channels; view should cap to MAX_VISIBLE_VOICES (4).
+            let mut traces = Vec::with_capacity(6);
+            let mut names = Vec::with_capacity(6);
+            let mut peaks = Vec::with_capacity(6);
+            for i in 0..6 {
+                let mut tr = ScopeTrace::new(4);
+                tr.fill(&[0.2, -0.4, 0.6, -0.1]);
+                traces.push(tr);
+                names.push(format!("CH{}", i + 1));
+                peaks.push(if i == 0 { 0.75 } else { 0.0 });
+            }
+            let frame = SharedAudioFrame {
+                status: WorkerStatus::Playing,
+                has_viz_snapshot: true,
+                traces,
+                channel_names: names,
+                peaks,
+                ..SharedAudioFrame::default()
+            };
+            assert!(session.sync_for_demand(&frame));
+            *log.borrow_mut() = RecordedDraw::default();
+
+            session.run_view(&mut view, owner);
+            assert!(session.viz_demanded());
+            let drawn = log.borrow();
+            let lens: Vec<usize> = drawn.polylines.iter().map(Vec::len).collect();
+            assert_eq!(lens, vec![4, 4, 4, 4]);
+            assert!(drawn.texts.iter().any(|t| t == "VOICE 1"));
+            assert!(drawn.texts.iter().any(|t| t == "VOICE 4"));
+            assert!(!drawn.texts.iter().any(|t| t == "VOICE 5"));
+            assert!(drawn.texts.iter().any(|t| t == "CH1"));
+            assert!(drawn.texts.iter().any(|t| t == "PEAK  75%"));
+            assert!(drawn.texts.iter().any(|t| t == "PEAK   0%"));
+            // Only voice 0 has peak > 0.01, so 4 background tracks + 1 lit bar = 5 rects.
+            assert_eq!(drawn.fill_rects.len(), 5);
+            assert_eq!(drawn.canvas_ids.len(), 8);
+            assert_eq!(drawn.hlines, 4 * (GRID_DIVISIONS as usize - 1));
+            assert_eq!(drawn.vlines, 4 * (GRID_DIVISIONS as usize - 1));
+        });
+    }
+
+    #[test]
+    fn scopes_plugin_view_sanitizes_samples_peaks_flatlines_and_empty_names() {
+        use retrovert_messages::VizFrame;
+
+        let host = HostServices::new();
+        let log = Rc::new(RefCell::new(RecordedDraw::default()));
+        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
+        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
+
+        host.with_get_service(|fallback_get, fallback_ctx| {
+            // SAFETY: adapters live for the entire closure.
+            let mut rec = unsafe {
+                RecordingHost {
+                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
+                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
+                    fallback_get,
+                    fallback_ctx,
+                }
+            };
+            // SAFETY: `rec` and `host` stay live until `view` drops.
+            let services = unsafe { Services::new(Some(lookup_recording), (&raw mut rec).cast()) };
+            let Some(mut view) = ScopesPluginView::create(&services) else {
+                panic!("ScopesPluginView::create returned None");
+            };
+            let owner = NonZeroU64::new(3).unwrap_or(NonZeroU64::MIN);
+            let mut session = SessionBridge::new();
+
+            // 0-channel VizFrame renders empty state.
+            session.publish::<VizFrame>(|b| {
+                VizFrame::write(b).channels(0, |_, _| {});
+            });
+            session.run_view(&mut view, owner);
+            assert!(
+                log.borrow()
+                    .texts
+                    .iter()
+                    .any(|t| t == "Waiting for audio scopes...")
+            );
+
+            // Channel 0: < 2 samples -> flatline via hline; Channel 1: non-finite/out-of-range.
+            *log.borrow_mut() = RecordedDraw::default();
+            session.publish::<VizFrame>(|b| {
+                VizFrame::write(b).channels(2, |idx, mut ch| {
+                    if idx == 0 {
+                        ch.name("").peak(f32::NAN).samples(&[0.5]);
+                    } else {
+                        ch.name("BAD").peak(2.5).samples(&[f32::NAN, 3.0, -4.0]);
+                    }
+                });
+            });
+            session.run_view(&mut view, owner);
+            let drawn = log.borrow();
+            assert_eq!(drawn.polylines.len(), 1);
+            for &(x, y) in &drawn.polylines[0] {
+                assert!(x.is_finite() && (0.0..=FALLBACK_SCOPE_W).contains(&x));
+                assert!(y.is_finite() && (0.0..=FALLBACK_SCOPE_H).contains(&y));
+            }
+            // 2 cards * 3 grid hlines + 1 flatline hline for channel 0.
+            assert_eq!(drawn.hlines, 2 * (GRID_DIVISIONS as usize - 1) + 1);
+            assert!(drawn.texts.iter().any(|t| t == "PEAK   0%"));
+            assert!(drawn.texts.iter().any(|t| t == "PEAK 100%"));
+            // Empty name on channel 0 must not push an empty text label.
+            assert!(!drawn.texts.iter().any(String::is_empty));
+            // 2 background tracks + 1 lit bar (NaN peak suppressed).
+            assert_eq!(drawn.fill_rects.len(), 3);
+        });
+    }
+}

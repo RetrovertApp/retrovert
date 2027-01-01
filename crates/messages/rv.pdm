@@ -81,9 +81,9 @@ command RequestStatus {}
 /// Requests visualization (`VizFrame`) data for the next frame.
 ///
 /// Acts as a coalesced per-frame lease: any number of views may send it in a
-/// frame to keep `VizFrame` serialization active without duplicating work.
-/// Views that stop sending it automatically release their demand.
-/// (Worker-side capture will follow the same lease once built-in scopes migrate.)
+/// frame to keep worker-side capture and `VizFrame` serialization active
+/// without duplicating work. Views that stop sending it automatically release
+/// their demand.
 command RequestViz {}
 
 /// Emitted once after the audio worker and plugin catalog initialize.

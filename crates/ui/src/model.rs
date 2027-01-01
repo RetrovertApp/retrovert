@@ -70,11 +70,7 @@ pub struct TrackMeta {
 pub struct VoiceState {
     pub index: usize,
     pub label: String,
-    pub note: String,
-    pub freq_hz: u32,
     pub peak: f32,
-    pub muted: bool,
-    pub solo: bool,
     pub trace: ScopeTrace,
 }
 
@@ -122,8 +118,6 @@ pub enum UiCommand {
     ToggleFavorite,
     StepSubsong(i32),
     ToggleLpFilter,
-    ToggleVoiceMute(usize),
-    ToggleVoiceSolo(usize),
     SetVolume(f32),
     ToggleMute,
     SetTheme(ThemeKind),

@@ -143,16 +143,6 @@ impl DemoSession {
             UiCommand::ToggleLpFilter => {
                 self.snapshot.lp_filter = !self.snapshot.lp_filter;
             }
-            UiCommand::ToggleVoiceMute(idx) => {
-                if let Some(voice) = self.snapshot.voices.get_mut(idx) {
-                    voice.muted = !voice.muted;
-                }
-            }
-            UiCommand::ToggleVoiceSolo(idx) => {
-                if let Some(voice) = self.snapshot.voices.get_mut(idx) {
-                    voice.solo = !voice.solo;
-                }
-            }
             UiCommand::SetVolume(vol) => {
                 self.snapshot.volume = vol.clamp(0.0, 1.0);
                 if self.snapshot.volume > 0.0 {
@@ -194,18 +184,11 @@ impl DemoSession {
     }
 
     fn refresh_scopes(&mut self) {
-        let any_solo = self.snapshot.voices.iter().any(|v| v.solo);
         let phase = self.phase;
         let playing = self.snapshot.is_playing;
         let mut buf = [0.0_f32; SCOPE_POINTS];
 
         for voice in &mut self.snapshot.voices {
-            let audible = !voice.muted && (!any_solo || voice.solo);
-            if !audible {
-                voice.trace.fill(&[]);
-                voice.peak = 0.0;
-                continue;
-            }
             #[allow(clippy::cast_precision_loss)]
             let voice_index = voice.index as f32;
             let anim_phase = if playing {
@@ -265,26 +248,18 @@ fn fill_demo_wave(voice_idx: usize, phase: f32, out: &mut [f32]) {
 
 fn build_voices(track: &TrackMeta, phase: f32) -> Vec<VoiceState> {
     let count = usize::from(track.channels).clamp(1, 3);
-    let specs: [(&str, &str, u32); 3] = [
-        ("Pulse · PWM", "C-4", 262),
-        ("Triangle", "G-3", 196),
-        ("Sawtooth", "G-2", 98),
-    ];
+    let specs: [&str; 3] = ["Pulse · PWM", "Triangle", "Sawtooth"];
     let mut buf = [0.0_f32; SCOPE_POINTS];
     (0..count)
         .map(|i| {
-            let (label, note_name, freq_hz) = specs[i % specs.len()];
+            let label = specs[i % specs.len()];
             let mut scope = ScopeTrace::new(SCOPE_POINTS);
             fill_demo_wave(i, phase, &mut buf);
             scope.fill(&buf);
             VoiceState {
                 index: i,
                 label: label.to_owned(),
-                note: note_name.to_owned(),
-                freq_hz,
                 peak: 0.72,
-                muted: false,
-                solo: false,
                 trace: scope,
             }
         })

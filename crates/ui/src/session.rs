@@ -11,9 +11,11 @@ use retrovert_messages::{
     CatalogPhase as MsgCatalogPhase, CatalogUpdated, CheckCatalogUpdates, OpenTrack, PlaybackState,
     PlaybackStatus, RequestStatus, RequestViz, Seek, SetVolume, Stop, TogglePause, VizFrame,
 };
+use retrovert_present::ScopeTrace;
 use retrovert_view_api::ffi::{RvMessage, RvSession};
 use retrovert_view_api::{Queue, View, ViewSession, cast};
 
+use crate::model::VoiceState;
 use crate::player_session::{
     AudioSession, CatalogPhase, CatalogStatus, SharedAudioFrame, WorkerStatus,
 };
@@ -135,9 +137,8 @@ impl SessionBridge {
     }
 
     /// Returns `true` if any view sent [`RequestViz`] during the current frame.
-    #[cfg(test)]
     #[must_use]
-    fn viz_requested(&self) -> bool {
+    pub fn viz_demanded(&self) -> bool {
         self.viz_requested
     }
 
@@ -153,6 +154,14 @@ impl SessionBridge {
         self.frame_events.remove(&viz_id);
     }
 
+    /// Clears retained [`VizFrame`] data, per-frame events, and pending [`RequestViz`] demand
+    /// while an asynchronous track mount is still in flight so stale state cannot leak.
+    pub fn reset_viz_for_mount(&mut self) {
+        let _ = self.take_viz_demand();
+        self.clear_viz();
+        self.frame_events.clear();
+    }
+
     /// Syncs playback and catalog status, and encodes `VizFrame` once (reusing a scratch buffer)
     /// only if at least one view sent [`RequestViz`] during the previous frame.
     ///
@@ -163,6 +172,34 @@ impl SessionBridge {
         self.sync_status_from_audio(frame);
         if demanded {
             self.sync_viz_from_audio(frame);
+        } else {
+            self.clear_viz();
+        }
+        demanded
+    }
+
+    /// Syncs demo-mode status and publishes `voices` into `VizFrame` (even when paused or idle)
+    /// only if at least one view sent [`RequestViz`] during the previous frame.
+    #[must_use]
+    pub fn sync_demo_for_demand(
+        &mut self,
+        frame: &SharedAudioFrame,
+        voices: &[VoiceState],
+    ) -> bool {
+        let demanded = self.take_viz_demand();
+        self.sync_status_from_audio(frame);
+        if demanded && !voices.is_empty() {
+            self.encode_viz_channels(
+                frame.position_ms,
+                frame.order,
+                frame.pattern,
+                frame.row,
+                voices.len(),
+                |idx| {
+                    let voice = &voices[idx];
+                    (voice.label.as_str(), voice.peak, Some(&voice.trace))
+                },
+            );
         } else {
             self.clear_viz();
         }
@@ -182,31 +219,52 @@ impl SessionBridge {
         self.sync_viz_from_audio(frame);
     }
 
+    fn encode_viz_channels<'a>(
+        &mut self,
+        position_ms: i64,
+        order: u8,
+        pattern: u8,
+        row: u32,
+        count: usize,
+        mut channel_at: impl FnMut(usize) -> (&'a str, f32, Option<&'a ScopeTrace>),
+    ) {
+        let viz_id = VizFrame::message().id;
+        let entry = self.latest.entry(viz_id).or_default();
+        entry.clear();
+        let samples = &mut self.viz_samples;
+        let mut vf = VizFrame::write(entry);
+        vf.position_ms(position_ms)
+            .order(order)
+            .pattern(pattern)
+            .row(row);
+        vf.channels(count, |idx, mut ch| {
+            let (name, peak, trace) = channel_at(idx);
+            samples.clear();
+            if let Some(trace) = trace {
+                samples.extend(trace.points().iter().map(|p| p.y));
+            }
+            ch.name(name).peak(peak).samples(samples);
+        });
+        self.frame_events.insert(viz_id);
+    }
+
     fn sync_viz_from_audio(&mut self, frame: &SharedAudioFrame) {
         if frame.has_viz_snapshot
             && !frame.traces.is_empty()
-            && frame.status == WorkerStatus::Playing
+            && matches!(frame.status, WorkerStatus::Playing | WorkerStatus::Paused)
         {
-            let count = frame.traces.len();
-            let viz_id = VizFrame::message().id;
-            let entry = self.latest.entry(viz_id).or_default();
-            entry.clear();
-            let samples = &mut self.viz_samples;
-            let mut vf = VizFrame::write(entry);
-            vf.position_ms(frame.position_ms)
-                .order(frame.order)
-                .pattern(frame.pattern)
-                .row(frame.row);
-            vf.channels(count, |idx, mut ch| {
-                let name = frame.channel_names.get(idx).map_or("", String::as_str);
-                let peak = frame.peaks.get(idx).copied().unwrap_or(0.0);
-                samples.clear();
-                if let Some(trace) = frame.traces.get(idx) {
-                    samples.extend(trace.points().iter().map(|p| p.y));
-                }
-                ch.name(name).peak(peak).samples(samples);
-            });
-            self.frame_events.insert(viz_id);
+            self.encode_viz_channels(
+                frame.position_ms,
+                frame.order,
+                frame.pattern,
+                frame.row,
+                frame.traces.len(),
+                |idx| {
+                    let name = frame.channel_names.get(idx).map_or("", String::as_str);
+                    let peak = frame.peaks.get(idx).copied().unwrap_or(0.0);
+                    (name, peak, frame.traces.get(idx))
+                },
+            );
         } else {
             self.clear_viz();
         }
@@ -562,9 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_from_audio_clears_viz_frame_when_not_playing() {
-        use retrovert_present::ScopeTrace;
-
+    fn sync_from_audio_retains_viz_when_paused_and_clears_otherwise() {
         let mut session = SessionBridge::new();
         let mut trace = ScopeTrace::new(4);
         trace.fill(&[0.5, -0.5]);
@@ -579,13 +635,116 @@ mod tests {
         session.sync_from_audio(&frame);
         assert!(session.latest_raw(VizFrame::message().id).is_some());
 
+        frame.status = WorkerStatus::Paused;
+        session.sync_from_audio(&frame);
+        assert!(session.latest_raw(VizFrame::message().id).is_some());
+
         frame.has_viz_snapshot = false;
         session.sync_from_audio(&frame);
         assert!(session.latest_raw(VizFrame::message().id).is_none());
 
         frame.has_viz_snapshot = true;
-        frame.status = WorkerStatus::Idle;
-        session.sync_from_audio(&frame);
+        for status in [
+            WorkerStatus::Idle,
+            WorkerStatus::Finished,
+            WorkerStatus::Error,
+        ] {
+            frame.status = status;
+            session.sync_from_audio(&frame);
+            assert!(session.latest_raw(VizFrame::message().id).is_none());
+        }
+    }
+
+    #[test]
+    fn sync_demo_for_demand_publishes_when_paused_or_idle_and_resets_on_mount() {
+        struct RequestOnly;
+        impl View for RequestOnly {
+            fn update(&mut self, session: &ViewSession<'_>) {
+                session.send::<RequestViz>(|b| {
+                    RequestViz::write(b);
+                });
+            }
+        }
+        struct EventProbe {
+            saw_status_event: bool,
+            saw_catalog_event: bool,
+        }
+        impl View for EventProbe {
+            fn update(&mut self, session: &ViewSession<'_>) {
+                self.saw_status_event = session.event_at::<PlaybackStatus>(0).is_some();
+                self.saw_catalog_event = session.event_at::<CatalogUpdated>(0).is_some();
+            }
+        }
+
+        let mut trace = ScopeTrace::new(4);
+        trace.fill(&[0.25, -0.75]);
+        let voices = vec![VoiceState {
+            index: 0,
+            label: "Pulse".to_owned(),
+            peak: 0.72,
+            trace,
+        }];
+        let frame = SharedAudioFrame {
+            status: WorkerStatus::Idle,
+            ..SharedAudioFrame::default()
+        };
+        let owner = NonZeroU64::new(1).unwrap_or(NonZeroU64::MIN);
+        let mut session = SessionBridge::new();
+
+        // Without demand, demo VizFrame is not published.
+        assert!(!session.sync_demo_for_demand(&frame, &voices));
+        assert!(session.latest_raw(VizFrame::message().id).is_none());
+
+        // With demand, idle/paused demo frame publishes voice traces and peaks.
+        session.run_view(&mut RequestOnly, owner);
+        assert!(session.viz_demanded());
+        assert!(session.sync_demo_for_demand(&frame, &voices));
+        let raw = session
+            .latest_raw(VizFrame::message().id)
+            .unwrap_or_default();
+        let vf = cast::<VizFrame>(VizFrame::message().id, raw);
+        assert_eq!(
+            vf.as_ref().map(|v| v.channels().len()),
+            Some(1),
+            "demo VizFrame should carry 1 voice channel"
+        );
+        let ch = vf.as_ref().and_then(|v| v.channels().get(0));
+        assert_eq!(
+            ch.as_ref().map(retrovert_messages::ScopeChannelView::name),
+            Some("Pulse")
+        );
+        assert_eq!(
+            ch.as_ref().map(retrovert_messages::ScopeChannelView::peak),
+            Some(0.72)
+        );
+        assert_eq!(ch.as_ref().map(|c| c.samples().get(1)), Some(Some(-0.75)));
+
+        // Pending demand + stale VizFrame/frame_events are cleared during mount mismatch,
+        // while status sync continues to clear old events and publish catalog updates.
+        session.run_view(&mut RequestOnly, owner);
+        assert!(session.viz_demanded());
+        session.reset_viz_for_mount();
+        let catalog_frame = SharedAudioFrame {
+            status: WorkerStatus::Idle,
+            catalog: CatalogStatus {
+                loaded_plugins: 7,
+                ..CatalogStatus::default()
+            },
+            ..SharedAudioFrame::default()
+        };
+        session.sync_status_from_audio(&catalog_frame);
+        let mut probe = EventProbe {
+            saw_status_event: false,
+            saw_catalog_event: false,
+        };
+        session.run_view(&mut probe, owner);
+        assert!(!probe.saw_status_event);
+        assert!(probe.saw_catalog_event);
+        assert!(!session.viz_demanded());
+        assert!(session.latest_raw(VizFrame::message().id).is_none());
+
+        // Once demand lapses, demo VizFrame stays cleared.
+        assert!(!session.sync_demo_for_demand(&frame, &voices));
         assert!(session.latest_raw(VizFrame::message().id).is_none());
     }
 
@@ -738,7 +897,7 @@ mod tests {
         };
         session.run_view(&mut v1, owner_a);
         session.run_view(&mut v2, owner_b);
-        assert!(session.viz_requested());
+        assert!(session.viz_demanded());
         assert_eq!(session.pending_commands, []);
         assert_eq!(v1.saw_peak, None);
         assert_eq!(v2.saw_peak, None);
@@ -775,7 +934,7 @@ mod tests {
         v2.want_viz = false;
         session.run_view(&mut v1, owner_a);
         session.run_view(&mut v2, owner_b);
-        assert!(!session.viz_requested());
+        assert!(!session.viz_demanded());
         assert!(!session.sync_for_demand(&frame));
         assert!(session.latest_raw(VizFrame::message().id).is_none());
     }

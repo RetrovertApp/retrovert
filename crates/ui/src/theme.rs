@@ -25,8 +25,6 @@ pub struct Palette {
     pub loop_marker: Color,
     pub waveform_dim: Color,
     pub waveform_lit: Color,
-    pub scope_grid: Color,
-    pub voice_colors: [Color; 4],
 }
 
 impl Palette {
@@ -60,13 +58,6 @@ impl Palette {
             loop_marker: Color::rgb(245, 158, 11),
             waveform_dim: Color::rgb(44, 56, 76),
             waveform_lit: Color::rgb(34, 211, 238),
-            scope_grid: Color::rgba(148, 175, 214, 18),
-            voice_colors: [
-                Color::rgb(34, 211, 238),
-                Color::rgb(34, 197, 94),
-                Color::rgb(245, 158, 11),
-                Color::rgb(168, 85, 247),
-            ],
         }
     }
 
@@ -91,13 +82,6 @@ impl Palette {
             loop_marker: Color::rgb(255, 123, 41),
             waveform_dim: Color::rgb(88, 66, 36),
             waveform_lit: Color::rgb(255, 176, 0),
-            scope_grid: Color::rgba(255, 176, 0, 22),
-            voice_colors: [
-                Color::rgb(255, 176, 0),
-                Color::rgb(255, 140, 26),
-                Color::rgb(230, 194, 60),
-                Color::rgb(255, 94, 58),
-            ],
         }
     }
 
@@ -122,19 +106,7 @@ impl Palette {
             loop_marker: Color::rgb(251, 191, 36),
             waveform_dim: Color::rgb(58, 78, 108),
             waveform_lit: Color::rgb(56, 189, 248),
-            scope_grid: Color::rgba(125, 211, 252, 20),
-            voice_colors: [
-                Color::rgb(56, 189, 248),
-                Color::rgb(74, 222, 128),
-                Color::rgb(251, 191, 36),
-                Color::rgb(251, 113, 133),
-            ],
         }
-    }
-
-    #[must_use]
-    pub const fn voice_color(&self, index: usize) -> Color {
-        self.voice_colors[index % self.voice_colors.len()]
     }
 }
 

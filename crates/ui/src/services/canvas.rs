@@ -109,23 +109,11 @@ impl UiCanvasHost for CanvasHost {
     }
 
     fn hline(&mut self, line: UiAxisLine) {
-        Painter::line(
-            line.x,
-            line.y,
-            line.x + line.length,
-            line.y,
-            Stroke::new(1.0, unpack_rgba(line.color_rgba)),
-        );
+        Painter::hline(line.x, line.y, line.length, unpack_rgba(line.color_rgba));
     }
 
     fn vline(&mut self, line: UiAxisLine) {
-        Painter::line(
-            line.x,
-            line.y,
-            line.x,
-            line.y + line.length,
-            Stroke::new(1.0, unpack_rgba(line.color_rgba)),
-        );
+        Painter::vline(line.x, line.y, line.length, unpack_rgba(line.color_rgba));
     }
 
     unsafe fn polyline(&mut self, points: *const UiPoint, points_size: u32, stroke: UiStroke) {

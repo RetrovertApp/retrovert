@@ -1,4 +1,5 @@
 pub mod chrome;
+pub mod scopes_plugin;
 pub mod sleeve;
 pub mod transport_plugin;
 

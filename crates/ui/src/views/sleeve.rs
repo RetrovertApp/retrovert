@@ -1,13 +1,13 @@
 use flowi::{
     BorderWidthConfig, Color, CornerRadius, Image, Item, ItemFlags, LayoutAlignmentX,
     LayoutAlignmentY, LayoutBorder, LayoutChildAlignment, LayoutConfig, LayoutDirection,
-    LayoutPadding, LayoutSizing, Painter, PainterImage, PolyPoint, PolylineFlags, PolylineStyle,
-    Scroll, ScrollAreaConfig, Stroke, UiInput, element_state, fit, fixed, grow,
+    LayoutPadding, LayoutSizing, Painter, PainterImage, Scroll, ScrollAreaConfig, UiInput,
+    element_state, fit, fixed, grow,
 };
 
 use crate::assets::CoverAssets;
 use crate::font::UiFonts;
-use crate::model::{TrackMeta, UiCommand, UiSnapshot, VoiceState, format_time};
+use crate::model::{TrackMeta, UiCommand, UiSnapshot, format_time};
 use crate::theme::Palette;
 use crate::views::{
     PillStyle, clickable_pill, container, container_auto, hdivider, spacer_grow, text_tracked,
@@ -20,6 +20,7 @@ pub fn draw_sleeve_workspace(
     fonts: &UiFonts,
     assets: &CoverAssets,
     commands: &mut Vec<UiCommand>,
+    draw_scopes: impl FnOnce(),
 ) {
     let Some(track) = snap.active_track() else {
         return;
@@ -52,7 +53,7 @@ pub fn draw_sleeve_workspace(
                     ..LayoutConfig::default()
                 },
                 || {
-                    draw_voice_scopes_row(snap, p, fonts, commands);
+                    draw_scopes();
                     draw_waveform_overview(snap, track, p, fonts, commands);
                     draw_session_playlist(snap, p, fonts, commands);
                 },
@@ -267,242 +268,6 @@ fn draw_meta_cell(label: &str, value: &str, value_color: Color, p: &Palette, fon
         || {
             text_tracked(label, fonts.mono, 9, p.text_muted, 1);
             text_ui(value, fonts.mono, 12, value_color);
-        },
-    );
-}
-
-fn draw_voice_scopes_row(
-    snap: &UiSnapshot,
-    p: &Palette,
-    fonts: &UiFonts,
-    commands: &mut Vec<UiCommand>,
-) {
-    container_auto(
-        LayoutConfig {
-            direction: LayoutDirection::LeftToRight,
-            sizing: LayoutSizing {
-                width: grow!(),
-                height: fixed!(248.0),
-            },
-            child_gap: 12,
-            ..LayoutConfig::default()
-        },
-        || {
-            for voice in &snap.voices {
-                draw_voice_card(voice, p, fonts, commands);
-            }
-        },
-    );
-}
-
-#[allow(clippy::too_many_lines)]
-fn draw_voice_card(
-    voice: &VoiceState,
-    p: &Palette,
-    fonts: &UiFonts,
-    commands: &mut Vec<UiCommand>,
-) {
-    let color = p.voice_color(voice.index);
-    let scope_id = format!("voice_scope_{}", voice.index);
-    let solo_id = format!("voice_solo_{}", voice.index);
-    let mute_id = format!("voice_mute_{}", voice.index);
-
-    container_auto(
-        LayoutConfig {
-            direction: LayoutDirection::TopToBottom,
-            sizing: LayoutSizing {
-                width: grow!(),
-                height: grow!(),
-            },
-            padding: LayoutPadding::from(12),
-            child_gap: 8,
-            color: p.card,
-            radius: CornerRadius::uniform(8.0),
-            border: LayoutBorder::solid(p.border_subtle, BorderWidthConfig::all(1)),
-            ..LayoutConfig::default()
-        },
-        || {
-            // Card header: VOICE N + waveform type + S / M buttons
-            container_auto(
-                LayoutConfig {
-                    direction: LayoutDirection::LeftToRight,
-                    sizing: LayoutSizing {
-                        width: grow!(),
-                        height: fit!(),
-                    },
-                    child_gap: 8,
-                    child_alignment: LayoutChildAlignment {
-                        x: LayoutAlignmentX::Left,
-                        y: LayoutAlignmentY::Center,
-                    },
-                    ..LayoutConfig::default()
-                },
-                || {
-                    let voice_title = format!("VOICE {}", voice.index + 1);
-                    text_tracked(&voice_title, fonts.mono, 11, color, 1);
-                    text_ui(&voice.label, fonts.ui, 11, p.text_muted);
-
-                    spacer_grow();
-
-                    let (solo_fill, solo_border, solo_text) = if voice.solo {
-                        (p.accent_soft, p.accent, p.accent)
-                    } else {
-                        (p.card_elevated, p.border_subtle, p.text_muted)
-                    };
-                    if clickable_pill(
-                        &solo_id,
-                        "S",
-                        PillStyle {
-                            font: fonts.mono,
-                            font_size: 10,
-                            bg: solo_fill,
-                            border: solo_border,
-                            text_color: solo_text,
-                            pad_h: 6,
-                            pad_v: 3,
-                            radius: 4.0,
-                        },
-                    ) {
-                        commands.push(UiCommand::ToggleVoiceSolo(voice.index));
-                    }
-
-                    let (mute_fill, mute_border, mute_text) = if voice.muted {
-                        (
-                            Color::rgba(239, 68, 68, 48),
-                            Color::rgb(239, 68, 68),
-                            Color::rgb(239, 68, 68),
-                        )
-                    } else {
-                        (p.card_elevated, p.border_subtle, p.text_muted)
-                    };
-                    if clickable_pill(
-                        &mute_id,
-                        "M",
-                        PillStyle {
-                            font: fonts.mono,
-                            font_size: 10,
-                            bg: mute_fill,
-                            border: mute_border,
-                            text_color: mute_text,
-                            pad_h: 6,
-                            pad_v: 3,
-                            radius: 4.0,
-                        },
-                    ) {
-                        commands.push(UiCommand::ToggleVoiceMute(voice.index));
-                    }
-                },
-            );
-
-            // Live Oscilloscope Canvas
-            container(
-                scope_id.as_str(),
-                LayoutConfig {
-                    sizing: LayoutSizing {
-                        width: grow!(),
-                        height: grow!(),
-                    },
-                    ..LayoutConfig::default()
-                },
-                || {
-                    let _ = Item::behavior(scope_id.as_str(), ItemFlags::CLICKABLE);
-                    let st = element_state(scope_id.as_str());
-                    let w = if st.found && st.size.x > 1.0 {
-                        st.size.x
-                    } else {
-                        260.0
-                    };
-                    let h = if st.found && st.size.y > 1.0 {
-                        st.size.y
-                    } else {
-                        160.0
-                    };
-                    draw_scope_canvas(voice, w, h, color, p);
-                },
-            );
-
-            // Card footer: Note + Hz + peak bar
-            container_auto(
-                LayoutConfig {
-                    direction: LayoutDirection::LeftToRight,
-                    sizing: LayoutSizing {
-                        width: grow!(),
-                        height: fixed!(16.0),
-                    },
-                    child_gap: 8,
-                    child_alignment: LayoutChildAlignment {
-                        x: LayoutAlignmentX::Left,
-                        y: LayoutAlignmentY::Center,
-                    },
-                    ..LayoutConfig::default()
-                },
-                || {
-                    text_ui(&voice.note, fonts.mono, 11, color);
-                    let hz = format!("{} Hz", voice.freq_hz);
-                    text_ui(&hz, fonts.mono, 11, p.text_muted);
-
-                    spacer_grow();
-
-                    let peak_id = format!("voice_peak_{}", voice.index);
-                    container(
-                        peak_id.as_str(),
-                        LayoutConfig {
-                            sizing: LayoutSizing {
-                                width: fixed!(42.0),
-                                height: fixed!(6.0),
-                            },
-                            ..LayoutConfig::default()
-                        },
-                        || {
-                            Painter::rect_rounded(0.0, 1.0, 42.0, 4.0, 2.0, p.border_subtle);
-                            let lit = (42.0 * voice.peak.clamp(0.0, 1.0)).max(2.0);
-                            if voice.peak > 0.01 {
-                                Painter::rect_rounded(0.0, 1.0, lit, 4.0, 2.0, color);
-                            }
-                        },
-                    );
-                },
-            );
-        },
-    );
-}
-
-fn draw_scope_canvas(voice: &VoiceState, w: f32, h: f32, color: Color, p: &Palette) {
-    // Faint oscilloscope grid
-    for i in 1_u8..4 {
-        let gx = w * (f32::from(i) / 4.0);
-        Painter::vline(gx, 0.0, h, p.scope_grid);
-    }
-    for i in 1_u8..4 {
-        let gy = h * (f32::from(i) / 4.0);
-        Painter::hline(0.0, gy, w, p.scope_grid);
-    }
-
-    let mid_y = h * 0.5;
-    let amp = (h * 0.42).max(1.0);
-    let src = voice.trace.points();
-    if src.len() < 2 {
-        Painter::hline(0.0, mid_y, w, color);
-        return;
-    }
-
-    let mut pts = Vec::with_capacity(src.len());
-    for pt in src {
-        pts.push(PolyPoint {
-            x: pt.x * w,
-            y: mid_y - pt.y * amp,
-            intensity: 1.0,
-        });
-    }
-
-    let fill_color = Color::rgba(color.r, color.g, color.b, 28);
-    Painter::polyline(
-        &pts,
-        PolylineStyle {
-            stroke: Stroke::new(1.8, color),
-            flags: PolylineFlags::FILLED,
-            fill_color,
-            baseline_y: mid_y,
         },
     );
 }
