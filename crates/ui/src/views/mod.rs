@@ -2,6 +2,7 @@ pub mod chrome;
 pub mod scopes_plugin;
 pub mod settings;
 pub mod sleeve;
+pub mod tracker;
 
 use flowi::{
     Color, CornerRadius, FontId, Item, ItemFlags, Layout, LayoutBorder, LayoutChildAlignment,

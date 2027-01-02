@@ -5,7 +5,7 @@ use flowi::{
 };
 
 use crate::font::UiFonts;
-use crate::model::{RepeatMode, UiCommand, UiSnapshot, format_time};
+use crate::model::{MainTab, RepeatMode, UiCommand, UiSnapshot, format_time};
 use crate::player_session::{CatalogPhase, CatalogStatus};
 use crate::theme::Palette;
 use crate::views::{
@@ -15,6 +15,7 @@ use crate::views::{
 
 pub fn draw_top_bar(
     catalog: &CatalogStatus,
+    active_tab: MainTab,
     settings_open: bool,
     p: &Palette,
     fonts: &UiFonts,
@@ -67,8 +68,24 @@ pub fn draw_top_bar(
                     ..LayoutConfig::default()
                 },
                 || {
-                    draw_nav_tab("NOW PLAYING", true, p, fonts);
-                    draw_nav_tab("TRACKER", false, p, fonts);
+                    if draw_nav_tab(
+                        "nav_now_playing",
+                        "NOW PLAYING",
+                        !settings_open && active_tab == MainTab::NowPlaying,
+                        p,
+                        fonts,
+                    ) {
+                        commands.push(UiCommand::SelectTab(MainTab::NowPlaying));
+                    }
+                    if draw_nav_tab(
+                        "nav_tracker",
+                        "TRACKER",
+                        !settings_open && active_tab == MainTab::Tracker,
+                        p,
+                        fonts,
+                    ) {
+                        commands.push(UiCommand::SelectTab(MainTab::Tracker));
+                    }
                 },
             );
 
@@ -206,8 +223,15 @@ fn draw_catalog_pill(
     }
 }
 
-fn draw_nav_tab(label: &str, active: bool, p: &Palette, fonts: &UiFonts) {
-    let color = if active { p.text_primary } else { p.text_muted };
+fn draw_nav_tab(id: &str, label: &str, active: bool, p: &Palette, fonts: &UiFonts) -> bool {
+    let hovered = element_state(id).hot;
+    let color = if active {
+        p.text_primary
+    } else if hovered {
+        p.text_secondary
+    } else {
+        p.text_muted
+    };
     let border = if active {
         LayoutBorder::solid(
             p.accent,
@@ -219,7 +243,9 @@ fn draw_nav_tab(label: &str, active: bool, p: &Palette, fonts: &UiFonts) {
     } else {
         LayoutBorder::NONE
     };
-    container_auto(
+    let mut clicked = false;
+    container(
+        id,
         LayoutConfig {
             direction: LayoutDirection::LeftToRight,
             sizing: LayoutSizing {
@@ -227,8 +253,8 @@ fn draw_nav_tab(label: &str, active: bool, p: &Palette, fonts: &UiFonts) {
                 height: grow!(),
             },
             padding: LayoutPadding {
-                left: 2,
-                right: 2,
+                left: 4,
+                right: 4,
                 top: 0,
                 bottom: 0,
             },
@@ -237,9 +263,13 @@ fn draw_nav_tab(label: &str, active: bool, p: &Palette, fonts: &UiFonts) {
             ..LayoutConfig::default()
         },
         || {
+            if Item::behavior(id, ItemFlags::CLICKABLE).clicked {
+                clicked = true;
+            }
             text_tracked(label, fonts.mono, 11, color, 1);
         },
     );
+    clicked
 }
 
 #[allow(clippy::too_many_lines)]

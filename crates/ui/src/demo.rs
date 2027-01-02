@@ -73,7 +73,8 @@ impl DemoSession {
             | UiCommand::StepSubsong(_)
             | UiCommand::OpenFile
             | UiCommand::CheckPluginUpdates
-            | UiCommand::ToggleSettings => {}
+            | UiCommand::ToggleSettings
+            | UiCommand::SelectTab(_) => {}
         }
     }
 }

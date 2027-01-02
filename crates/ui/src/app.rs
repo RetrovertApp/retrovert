@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use flowi::{LayoutConfig, LayoutDirection, LayoutSizing, UiInput, grow};
 use playlist_engine::{Engine as PlaylistEngine, ItemId, ItemSpec, Mode, PlaylistId};
+use retrovert_present::PatternGrid;
 use retrovert_ui_service::{AMBER_PALETTE, DARK_PALETTE};
 use retrovert_view_api::{Services, View};
 
 use crate::demo::DemoSession;
 use crate::file_dialog::PendingFileDialog;
 use crate::font::UiFonts;
-use crate::model::{RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot};
+use crate::model::{MainTab, RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot};
 use crate::player_session::{
     AudioSession, CatalogStatus, SharedAudioFrame, WorkerStatus, collect_plugin_writes,
     reconcile_plugin_modules,
@@ -18,8 +19,9 @@ use crate::player_session::{
 use crate::services::HostServices;
 use crate::session::{SessionBridge, SessionCommand};
 use crate::theme::{Palette, apply_flowi_theme};
-use crate::views::scopes_plugin::ScopesPluginView;
+use crate::views::scopes_plugin::{ScopesLayoutMode, ScopesPluginView};
 use crate::views::settings::SettingsView;
+use crate::views::tracker::{TrackerData, TrackerView};
 use crate::views::{chrome, container_auto, sleeve};
 
 struct MountedView<V> {
@@ -67,8 +69,17 @@ pub struct RetrovertUi {
     handled_finish_req_id: u64,
     last_dir: Option<PathBuf>,
     last_capture_enabled: Option<bool>,
+    active_tab: MainTab,
     show_settings: bool,
     settings_view: SettingsView,
+    tracker_view: TrackerView,
+    tracker_pattern: PatternGrid,
+    tracker_pattern_row_budget: usize,
+    tracker_channel_names: Vec<String>,
+    tracker_column_labels: Vec<String>,
+    tracker_scope_channels: usize,
+    tracker_cursor: u32,
+    last_pattern_rev: u64,
     plugin_settings_modules: HashSet<String>,
     // Declared before `host_services` so plugin views drop before their borrowed service vtables.
     scopes_view: Option<MountedView<ScopesPluginView>>,
@@ -101,8 +112,17 @@ impl RetrovertUi {
             handled_finish_req_id: 0,
             last_dir: std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Music")),
             last_capture_enabled: None,
+            active_tab: MainTab::NowPlaying,
             show_settings: false,
             settings_view: SettingsView::new(),
+            tracker_view: TrackerView::new(),
+            tracker_pattern: PatternGrid::empty(),
+            tracker_pattern_row_budget: 0,
+            tracker_channel_names: Vec::new(),
+            tracker_column_labels: Vec::new(),
+            tracker_scope_channels: 0,
+            tracker_cursor: 0,
+            last_pattern_rev: 0,
             plugin_settings_modules: HashSet::new(),
             scopes_view,
             session_bridge: SessionBridge::new(),
@@ -120,6 +140,12 @@ impl RetrovertUi {
         if let Some(id) = module_id {
             self.settings_view.select_module(id);
         }
+    }
+
+    /// Switches the workspace directly to the Tracker panel.
+    pub fn open_tracker(&mut self) {
+        self.show_settings = false;
+        self.active_tab = MainTab::Tracker;
     }
 
     /// Appends `paths` (expanding directories) to the active playlist and starts
@@ -224,10 +250,8 @@ impl RetrovertUi {
         }
     }
 
-    /// Advances state for one frame and emits the `flowi` layout tree.
-    pub fn tick_and_draw(&mut self) {
+    fn prepare_frame(&mut self) -> (Palette, CatalogStatus) {
         self.poll_file_dialog();
-
         self.sync_plugin_settings();
 
         if self.real_snapshot.is_some() {
@@ -259,6 +283,12 @@ impl RetrovertUi {
             .prepare_frame(self.fonts.ui, self.fonts.mono, ui_palette, viewport_w);
 
         self.sync_session_bridge(&catalog);
+        (palette, catalog)
+    }
+
+    /// Advances state for one frame and emits the `flowi` layout tree.
+    pub fn tick_and_draw(&mut self) {
+        let (palette, catalog) = self.prepare_frame();
 
         let mut commands: Vec<UiCommand> = Vec::new();
         {
@@ -279,6 +309,7 @@ impl RetrovertUi {
                 || {
                     chrome::draw_top_bar(
                         &catalog,
+                        self.active_tab,
                         self.show_settings,
                         &palette,
                         &self.fonts,
@@ -287,6 +318,29 @@ impl RetrovertUi {
                     if self.show_settings {
                         let store = self.host_services.settings_store();
                         self.settings_view.draw(&store.borrow(), &palette, &self.fonts);
+                    } else if self.active_tab == MainTab::Tracker {
+                        let tracker_data = TrackerData {
+                            grid: &self.tracker_pattern,
+                            channel_names: &self.tracker_channel_names,
+                            column_labels: &self.tracker_column_labels,
+                            scope_channel_count: self.tracker_scope_channels,
+                            cursor: self.tracker_cursor,
+                        };
+                        self.tracker_view.sync_track_rev(self.last_track_rev);
+                        self.tracker_view.draw(
+                            snap,
+                            &tracker_data,
+                            &palette,
+                            &self.fonts,
+                            |strip_spec| {
+                                run_scopes_view(
+                                    self.scopes_view.as_mut(),
+                                    &self.host_services,
+                                    &mut self.session_bridge,
+                                    ScopesLayoutMode::ChannelStrip(strip_spec),
+                                );
+                            },
+                        );
                     } else {
                         sleeve::draw_sleeve_workspace(
                             snap,
@@ -294,9 +348,12 @@ impl RetrovertUi {
                             &self.fonts,
                             &mut commands,
                             || {
-                                if let Some(view) = self.scopes_view.as_mut() {
-                                    view.run(&self.host_services, &mut self.session_bridge);
-                                }
+                                run_scopes_view(
+                                    self.scopes_view.as_mut(),
+                                    &self.host_services,
+                                    &mut self.session_bridge,
+                                    ScopesLayoutMode::Grid,
+                                );
                             },
                         );
                     }
@@ -310,7 +367,8 @@ impl RetrovertUi {
 
         let capture_needed = capture_enabled(
             self.real_snapshot.is_some(),
-            self.session_bridge.viz_demanded(),
+            self.session_bridge.viz_demanded()
+                || (self.active_tab == MainTab::Tracker && !self.show_settings),
         );
         if self.last_capture_enabled != Some(capture_needed) {
             self.last_capture_enabled = Some(capture_needed);
@@ -501,6 +559,11 @@ impl RetrovertUi {
             self.show_settings = !self.show_settings;
             return;
         }
+        if let UiCommand::SelectTab(tab) = cmd {
+            self.active_tab = tab;
+            self.show_settings = false;
+            return;
+        }
         if self.real_snapshot.is_none() {
             self.demo.apply(cmd);
             return;
@@ -546,8 +609,18 @@ impl RetrovertUi {
         }
     }
 
+    fn clear_tracker_state(&mut self) {
+        self.tracker_pattern = PatternGrid::empty();
+        self.tracker_pattern_row_budget = 0;
+        self.tracker_channel_names.clear();
+        self.tracker_column_labels.clear();
+        self.tracker_scope_channels = 0;
+        self.tracker_cursor = 0;
+    }
+
     fn handle_stop(&mut self) {
         self.audio.stop();
+        self.clear_tracker_state();
         if let Some(snap) = self.real_snapshot.as_mut() {
             snap.is_playing = false;
             snap.elapsed_sec = 0.0;
@@ -614,12 +687,16 @@ impl RetrovertUi {
     }
 
     fn mount_real_track(&mut self, index: usize, path: PathBuf, subsong_zero_based: u16) {
+        self.clear_tracker_state();
         let Some(snap) = self.real_snapshot.as_mut() else {
             return;
         };
         snap.current_track = index;
         snap.subsong = subsong_zero_based.saturating_add(1);
         snap.elapsed_sec = 0.0;
+        snap.order = 0;
+        snap.pattern = 0;
+        snap.row = 0;
         snap.status_message = None;
         let gain = if snap.muted { 0.0 } else { snap.volume };
         self.next_mount_req_id = self.next_mount_req_id.wrapping_add(1).max(1);
@@ -661,6 +738,36 @@ impl RetrovertUi {
                 .error
                 .clone()
                 .or_else(|| shared.audio_device_error.clone());
+            self.tracker_scope_channels = shared.traces.len();
+            self.tracker_cursor = if shared.pattern_grid.channels() > 0 {
+                shared.pattern_grid.cursor()
+            } else {
+                shared.row
+            };
+
+            if shared.pattern_rev != self.last_pattern_rev {
+                self.last_pattern_rev = shared.pattern_rev;
+                let src = &shared.pattern_grid;
+                if src.channels() == 0 {
+                    self.tracker_pattern = PatternGrid::empty();
+                    self.tracker_pattern_row_budget = 0;
+                } else {
+                    if self.tracker_pattern.channels() != src.channels()
+                        || self.tracker_pattern.columns() != src.columns()
+                        || self.tracker_pattern_row_budget < src.rows()
+                    {
+                        let budget = src.rows().max(1_024);
+                        self.tracker_pattern =
+                            PatternGrid::new(src.channels(), src.columns(), budget);
+                        self.tracker_pattern_row_budget = budget;
+                    }
+                    self.tracker_pattern.copy_from(src);
+                }
+                self.tracker_channel_names
+                    .clone_from(&shared.pattern_channel_names);
+                self.tracker_column_labels
+                    .clone_from(&shared.pattern_column_labels);
+            }
 
             if shared.track_rev != self.last_track_rev {
                 self.last_track_rev = shared.track_rev;
@@ -714,6 +821,18 @@ impl RetrovertUi {
 
 const fn capture_enabled(real_mode: bool, viz_demanded: bool) -> bool {
     real_mode && viz_demanded
+}
+
+fn run_scopes_view(
+    scopes_view: Option<&mut MountedView<ScopesPluginView>>,
+    host_services: &HostServices,
+    bridge: &mut SessionBridge,
+    mode: ScopesLayoutMode,
+) {
+    if let Some(view) = scopes_view {
+        view.view.set_layout_mode(mode);
+        view.run(host_services, bridge);
+    }
 }
 
 fn playlist_mode_for(repeat: RepeatMode) -> Mode {

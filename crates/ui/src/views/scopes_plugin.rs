@@ -12,6 +12,8 @@ use retrovert_view_api::{
     ServiceHandle, Services, SettingDesc, SettingsFacade, SettingsService, View, ViewSession,
 };
 
+use crate::model::is_master_channel;
+
 /// Settings module id registered by [`ScopesPluginView`].
 pub const SCOPES_SETTINGS_MODULE: &str = "retrovert.scopes";
 
@@ -62,11 +64,43 @@ impl Default for ScopesConfig {
     }
 }
 
+/// Geometry and horizontal scroll window for [`ScopesLayoutMode::ChannelStrip`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChannelStripSpec {
+    /// Width of the left row-number gutter in logical pixels.
+    pub gutter_width: f32,
+    /// Width of each channel scope card in logical pixels.
+    pub channel_width: f32,
+    /// Horizontal gap between the gutter and each channel card in logical pixels.
+    pub channel_gap: f32,
+    /// First visible channel index (horizontal scroll offset).
+    pub first_channel: usize,
+    /// Maximum number of visible channels in the current viewport.
+    pub visible_channels: usize,
+    /// Total number of channels in the tracker layout.
+    pub total_channels: usize,
+    /// Height of the scope strip in logical pixels.
+    pub strip_height: f32,
+}
+
+/// Layout mode controlling how [`ScopesPluginView`] arranges voice scope cards.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ScopesLayoutMode {
+    /// Multi-column responsive grid (used in Now Playing).
+    #[default]
+    Grid,
+    /// Single horizontal row of fixed-width scope cards aligned directly above
+    /// tracker channel columns, scrolling horizontally in lockstep.
+    ChannelStrip(ChannelStripSpec),
+}
+
 /// Multi-channel oscilloscope and peak meter row driven solely by `RequestViz` and `VizFrame`.
 pub struct ScopesPluginView {
     ui: UiBundle,
     settings: Option<ServiceHandle<SettingsService>>,
     config: ScopesConfig,
+    layout_mode: ScopesLayoutMode,
+    voice_indices: Vec<usize>,
     points: Vec<UiPoint>,
 }
 
@@ -85,8 +119,15 @@ impl ScopesPluginView {
             ui,
             settings,
             config,
+            layout_mode: ScopesLayoutMode::Grid,
+            voice_indices: Vec::new(),
             points: Vec::new(),
         })
+    }
+
+    /// Updates how scope cards are laid out on subsequent frames.
+    pub fn set_layout_mode(&mut self, mode: ScopesLayoutMode) {
+        self.layout_mode = mode;
     }
 
     fn register_settings(settings: SettingsFacade<'_>) {
@@ -390,9 +431,11 @@ impl ScopesPluginView {
                 ..UiPanelConfig::default()
             },
             || {
-                for idx in start..end {
-                    if let Some(ch) = channels.get(idx) {
-                        self.draw_voice_card(ctx, idx, ch, card_h);
+                for slot in start..end {
+                    if let Some(&src_idx) = self.voice_indices.get(slot) {
+                        if let Some(ch) = channels.get(src_idx) {
+                            self.draw_voice_card(ctx, slot, ch, card_h);
+                        }
                     }
                 }
                 let rendered = end.saturating_sub(start);
@@ -469,6 +512,264 @@ impl ScopesPluginView {
             },
         );
     }
+
+    fn draw_channel_strip(
+        &mut self,
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        viz: Option<&retrovert_messages::VizFrameView<'_>>,
+        spec: ChannelStripSpec,
+    ) {
+        let channels = viz.map(retrovert_messages::VizFrameView::channels);
+        let end = spec
+            .first_channel
+            .saturating_add(spec.visible_channels)
+            .min(spec.total_channels);
+
+        ctx.core.panel(
+            UiPanelConfig {
+                direction: UiLayoutDirection::Row as u32,
+                width_mode: UiSizeMode::Grow as u32,
+                height_mode: UiSizeMode::Fixed as u32,
+                height: spec.strip_height,
+                gap: spec.channel_gap,
+                padding: 0.0,
+                ..UiPanelConfig::default()
+            },
+            || {
+                // Left gutter aligned above the tracker row-number column.
+                ctx.core.panel(
+                    UiPanelConfig {
+                        direction: UiLayoutDirection::Column as u32,
+                        width_mode: UiSizeMode::Fixed as u32,
+                        width: spec.gutter_width,
+                        height_mode: UiSizeMode::Grow as u32,
+                        padding: 6.0,
+                        gap: 2.0,
+                        bg_rgba: ctx.palette.surface_base,
+                        border_rgba: ctx.palette.border,
+                        corner_radius: 6.0,
+                        ..UiPanelConfig::default()
+                    },
+                    || {
+                        ctx.core.text_styled_with(
+                            "CH",
+                            UiTextConfig {
+                                color_rgba: ctx.palette.text_secondary,
+                                font_size: 10.0,
+                                letter_spacing: 1.0,
+                                font_role: UiFontRole::Mono as u32,
+                                elide: false,
+                            },
+                        );
+                    },
+                );
+
+                for idx in spec.first_channel..end {
+                    let channel = channels.and_then(|arr| {
+                        let &src_idx = self.voice_indices.get(idx)?;
+                        arr.get(src_idx)
+                    });
+                    self.draw_strip_card(ctx, idx, channel, spec.channel_width, spec.strip_height);
+                }
+            },
+        );
+    }
+
+    fn draw_strip_card_header(
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        idx: usize,
+        name: Option<&str>,
+        color: u32,
+        clamped_peak: f32,
+        show_peaks: bool,
+    ) {
+        ctx.core.row(
+            UiContainerConfig {
+                gap: 6.0,
+                padding: 0.0,
+            },
+            || {
+                let title = format!("CH {:02}", idx + 1);
+                ctx.core.text_styled_with(
+                    &title,
+                    UiTextConfig {
+                        color_rgba: color,
+                        font_size: 10.0,
+                        letter_spacing: 0.5,
+                        font_role: UiFontRole::Mono as u32,
+                        elide: false,
+                    },
+                );
+                if let Some(label) = name.filter(|s| !s.is_empty()) {
+                    ctx.core.text_styled_with(
+                        label,
+                        UiTextConfig {
+                            color_rgba: ctx.palette.text_secondary,
+                            font_size: 10.0,
+                            letter_spacing: 0.0,
+                            font_role: UiFontRole::Ui as u32,
+                            elide: true,
+                        },
+                    );
+                }
+                ctx.core.flex_spacer();
+                if show_peaks {
+                    let peak_id = format!("tracker_peak_{idx}");
+                    ctx.canvas.canvas(
+                        peak_id.as_str(),
+                        UiCanvasConfig {
+                            width: 28.0,
+                            height: PEAK_BAR_H,
+                            bg_rgba: 0,
+                        },
+                        |_| {
+                            ctx.canvas.fill_rect(
+                                UiRect {
+                                    x: 0.0,
+                                    y: 1.0,
+                                    w: 28.0,
+                                    h: 4.0,
+                                },
+                                ctx.palette.border,
+                            );
+                            if clamped_peak > 0.01 {
+                                let lit = (28.0 * clamped_peak).max(2.0);
+                                ctx.canvas.fill_rect(
+                                    UiRect {
+                                        x: 0.0,
+                                        y: 1.0,
+                                        w: lit,
+                                        h: 4.0,
+                                    },
+                                    peak_meter_color(&ctx.palette, clamped_peak),
+                                );
+                            }
+                        },
+                    );
+                }
+            },
+        );
+    }
+
+    fn draw_strip_card(
+        &mut self,
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        idx: usize,
+        channel: Option<ScopeChannelView<'_>>,
+        channel_width: f32,
+        strip_height: f32,
+    ) {
+        let color = voice_color(&ctx.palette, idx);
+        let scope_id = format!("tracker_scope_{idx}");
+        let peak = channel.as_ref().map_or(0.0, ScopeChannelView::peak);
+        let clamped_peak = if peak.is_finite() {
+            peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fallback_h = (strip_height - 30.0).max(24.0);
+
+        ctx.core.panel(
+            UiPanelConfig {
+                direction: UiLayoutDirection::Column as u32,
+                width_mode: UiSizeMode::Fixed as u32,
+                width: channel_width,
+                height_mode: UiSizeMode::Grow as u32,
+                padding: 6.0,
+                gap: 4.0,
+                bg_rgba: ctx.palette.surface_elevated,
+                border_rgba: ctx.palette.border,
+                corner_radius: 6.0,
+                ..UiPanelConfig::default()
+            },
+            || {
+                Self::draw_strip_card_header(
+                    ctx,
+                    idx,
+                    channel.as_ref().map(ScopeChannelView::name),
+                    color,
+                    clamped_peak,
+                    self.config.show_peaks,
+                );
+
+                ctx.canvas.canvas(
+                    scope_id.as_str(),
+                    UiCanvasConfig {
+                        width: 0.0,
+                        height: 0.0,
+                        bg_rgba: 0,
+                    },
+                    |input| {
+                        let w = if input.width > 1.0 {
+                            input.width
+                        } else {
+                            (channel_width - 12.0).max(24.0)
+                        };
+                        let h = if input.height > 1.0 {
+                            input.height
+                        } else {
+                            fallback_h
+                        };
+                        if let Some(ch) = channel.as_ref() {
+                            self.draw_scope_trace(ctx, ch, w, h, color);
+                        } else {
+                            self.draw_flat_trace(ctx, w, h, ctx.palette.border);
+                        }
+                    },
+                );
+            },
+        );
+    }
+
+    fn draw_flat_trace(
+        &self,
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        w: f32,
+        h: f32,
+        color: u32,
+    ) {
+        let grid = ctx.palette.scope_grid;
+        for i in 1_u8..self.config.grid_divisions {
+            let ratio = f32::from(i) / f32::from(self.config.grid_divisions);
+            ctx.canvas.vline(UiAxisLine {
+                x: w * ratio,
+                y: 0.0,
+                length: h,
+                color_rgba: grid,
+            });
+            ctx.canvas.hline(UiAxisLine {
+                x: 0.0,
+                y: h * ratio,
+                length: w,
+                color_rgba: grid,
+            });
+        }
+        ctx.canvas.hline(UiAxisLine {
+            x: 0.0,
+            y: h * 0.5,
+            length: w,
+            color_rgba: color,
+        });
+    }
+    fn populate_voice_indices(&mut self, viz: Option<&retrovert_messages::VizFrameView<'_>>) {
+        self.voice_indices.clear();
+        let Some(frame) = viz else {
+            return;
+        };
+        let channels = frame.channels();
+        let total = channels.len();
+        for idx in 0..total {
+            if let Some(ch) = channels.get(idx) {
+                if !is_master_channel(ch.name()) {
+                    self.voice_indices.push(idx);
+                }
+            }
+        }
+        // Keep master scopes as a fallback when a decoder exposes only master output(s).
+        if self.voice_indices.is_empty() {
+            self.voice_indices.extend(0..total);
+        }
+    }
 }
 
 impl View for ScopesPluginView {
@@ -480,14 +781,17 @@ impl View for ScopesPluginView {
 
         let ctx = self.ui.borrow(session);
         let viz = session.latest::<VizFrame>();
-        let channel_count = viz.as_ref().map_or(0, |frame| {
-            let total = frame.channels().len();
-            if self.config.max_visible_voices == 0 {
-                total
-            } else {
-                total.min(self.config.max_visible_voices)
-            }
-        });
+        self.populate_voice_indices(viz.as_ref());
+
+        if let ScopesLayoutMode::ChannelStrip(spec) = self.layout_mode {
+            self.draw_channel_strip(&ctx, viz.as_ref(), spec);
+            return;
+        }
+        let channel_count = if self.config.max_visible_voices == 0 {
+            self.voice_indices.len()
+        } else {
+            self.voice_indices.len().min(self.config.max_visible_voices)
+        };
 
         if let Some(frame) = viz.filter(|_| channel_count > 0) {
             let channels = frame.channels();
@@ -1119,6 +1423,145 @@ mod tests {
             assert!(drawn.texts.iter().any(|t| t == "VOICE 26"));
             // 26 headers + 26 footers + 2 trailing placeholders in row 7 of 4 columns.
             assert_eq!(drawn.flex_spacers, 54);
+        });
+    }
+
+    #[test]
+    fn scopes_plugin_view_channel_strip_renders_visible_slice_and_requests_viz() {
+        let host = HostServices::new();
+        let log = Rc::new(RefCell::new(RecordedDraw::default()));
+        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
+        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
+
+        host.with_get_service(|fallback_get, fallback_ctx| {
+            // SAFETY: adapters live for the entire closure.
+            let mut rec = unsafe {
+                RecordingHost {
+                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
+                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
+                    fallback_get,
+                    fallback_ctx,
+                }
+            };
+            let owner = NonZeroU64::new(6).unwrap_or(NonZeroU64::MIN);
+            // SAFETY: `rec` and `host` stay live until `view` drops.
+            let services =
+                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
+            let Some(mut view) = ScopesPluginView::create(&services) else {
+                panic!("ScopesPluginView::create returned None");
+            };
+            view.set_layout_mode(ScopesLayoutMode::ChannelStrip(ChannelStripSpec {
+                gutter_width: 52.0,
+                channel_width: 150.0,
+                channel_gap: 6.0,
+                first_channel: 4,
+                visible_channels: 4,
+                total_channels: 10,
+                strip_height: 96.0,
+            }));
+
+            let mut session = SessionBridge::new();
+            session.publish::<VizFrame>(|b| {
+                VizFrame::write(b).channels(6, |idx, mut ch| {
+                    let name = format!("Voice {}", idx + 1);
+                    ch.name(&name).peak(0.6).samples(&[0.0, 0.4, -0.4]);
+                });
+            });
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
+
+            assert!(session.viz_demanded());
+            let drawn = log.borrow();
+            assert_eq!(drawn.scroll_begins, 0);
+            // Channels 4..8 are rendered: 4 and 5 have polylines, 6 and 7 draw flat traces.
+            assert_eq!(drawn.polylines.len(), 2);
+            assert!(drawn.texts.iter().any(|t| t == "CH"));
+            assert!(drawn.texts.iter().any(|t| t == "CH 05"));
+            assert!(drawn.texts.iter().any(|t| t == "CH 08"));
+            assert!(!drawn.texts.iter().any(|t| t == "CH 04"));
+            assert!(!drawn.texts.iter().any(|t| t == "CH 09"));
+            assert!(drawn.canvas_ids.iter().any(|id| id == "tracker_scope_4"));
+            assert!(drawn.canvas_ids.iter().any(|id| id == "tracker_scope_7"));
+        });
+    }
+
+    #[test]
+    fn scopes_plugin_view_filters_master_channel_for_grid_and_channel_strip() {
+        let host = HostServices::new();
+        let log = Rc::new(RefCell::new(RecordedDraw::default()));
+        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
+        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
+
+        host.with_get_service(|fallback_get, fallback_ctx| {
+            // SAFETY: adapters live for the entire closure.
+            let mut rec = unsafe {
+                RecordingHost {
+                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
+                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
+                    fallback_get,
+                    fallback_ctx,
+                }
+            };
+            let owner = NonZeroU64::new(7).unwrap_or(NonZeroU64::MIN);
+            // SAFETY: `rec` and `host` stay live until `view` drops.
+            let services =
+                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
+            let Some(mut view) = ScopesPluginView::create(&services) else {
+                panic!("ScopesPluginView::create returned None");
+            };
+
+            let names = ["Master", "Ch 1", "Ch 2", "Ch 3", "Ch 4"];
+            let mut session = SessionBridge::new();
+            session.publish::<VizFrame>(|b| {
+                VizFrame::write(b).channels(names.len(), |idx, mut ch| {
+                    ch.name(names[idx]).peak(0.5).samples(&[0.0, 0.25, -0.25]);
+                });
+            });
+
+            // Grid mode: Master excluded -> 4 voice cards in 1 row (no scroll, no Master label).
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
+            {
+                let drawn = log.borrow();
+                assert_eq!(drawn.polylines.len(), 4);
+                assert!(!drawn.texts.iter().any(|t| t == "Master"));
+                assert!(drawn.texts.iter().any(|t| t == "Ch 1"));
+                assert!(drawn.texts.iter().any(|t| t == "Ch 4"));
+            }
+
+            // ChannelStrip mode: CH 01 aligns with Ch 1 (not Master).
+            log.borrow_mut().texts.clear();
+            log.borrow_mut().polylines.clear();
+            view.set_layout_mode(ScopesLayoutMode::ChannelStrip(ChannelStripSpec {
+                gutter_width: 52.0,
+                channel_width: 150.0,
+                channel_gap: 6.0,
+                first_channel: 0,
+                visible_channels: 4,
+                total_channels: 4,
+                strip_height: 96.0,
+            }));
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
+            {
+                let drawn = log.borrow();
+                assert_eq!(drawn.polylines.len(), 4);
+                assert!(!drawn.texts.iter().any(|t| t == "Master"));
+                assert!(drawn.texts.iter().any(|t| t == "Ch 1"));
+                assert!(drawn.texts.iter().any(|t| t == "Ch 4"));
+            }
+
+            // Helper agrees on voice indices and falls back when only Master exists.
+            let channel_labels: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(
+                crate::model::select_voice_scope_indices(&channel_labels),
+                vec![1, 2, 3, 4]
+            );
+            let master_only = vec!["Master".to_owned()];
+            assert_eq!(
+                crate::model::select_voice_scope_indices(&master_only),
+                vec![0]
+            );
         });
     }
 }

@@ -15,6 +15,12 @@ const DEFAULT_HEIGHT: u32 = 850;
 const DEFAULT_HEADLESS_FRAMES: u32 = 12;
 const HEADLESS_DT: f32 = 1.0 / 60.0;
 
+enum InitialView {
+    NowPlaying,
+    Tracker,
+    Settings(Option<String>),
+}
+
 struct CliArgs {
     width: u32,
     height: u32,
@@ -26,8 +32,7 @@ struct CliArgs {
     plugin_dirs: Vec<PathBuf>,
     catalog_root: Option<PathBuf>,
     offline: bool,
-    settings: bool,
-    settings_module: Option<String>,
+    initial_view: InitialView,
     files: Vec<PathBuf>,
 }
 
@@ -58,8 +63,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut plugin_dirs = Vec::new();
     let mut catalog_root = None;
     let mut offline = false;
-    let mut settings = false;
-    let mut settings_module = None;
+    let mut initial_view = InitialView::NowPlaying;
     let mut files = Vec::new();
 
     let mut args = std::env::args_os().skip(1);
@@ -81,14 +85,17 @@ fn parse_args() -> Result<CliArgs, String> {
                 catalog_root = Some(PathBuf::from(next_val(&mut args, "--catalog-root")?));
             }
             Some("--offline") => offline = true,
-            Some("--settings") => settings = true,
+            Some("--tracker") => initial_view = InitialView::Tracker,
+            Some("--settings") => {
+                if !matches!(initial_view, InitialView::Settings(Some(_))) {
+                    initial_view = InitialView::Settings(None);
+                }
+            }
             Some("--settings-module") => {
-                settings = true;
-                settings_module = Some(
-                    next_val(&mut args, "--settings-module")?
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+                let module = next_val(&mut args, "--settings-module")?
+                    .to_string_lossy()
+                    .into_owned();
+                initial_view = InitialView::Settings(Some(module));
             }
             Some("--renderer") => {
                 let raw = next_val(&mut args, "--renderer")?;
@@ -126,8 +133,7 @@ fn parse_args() -> Result<CliArgs, String> {
         plugin_dirs,
         catalog_root,
         offline,
-        settings,
-        settings_module,
+        initial_view,
         files,
     })
 }
@@ -193,8 +199,10 @@ fn main() {
     };
     let audio = AudioSession::start(plugin_source, !cli.headless);
     let mut ui = RetrovertUi::new(fonts, audio, cli.files);
-    if cli.settings {
-        ui.open_settings(cli.settings_module.as_deref());
+    match cli.initial_view {
+        InitialView::NowPlaying => {}
+        InitialView::Tracker => ui.open_tracker(),
+        InitialView::Settings(module) => ui.open_settings(module.as_deref()),
     }
 
     if cli.headless {

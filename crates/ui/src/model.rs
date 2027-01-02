@@ -80,6 +80,13 @@ impl UiSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MainTab {
+    #[default]
+    NowPlaying,
+    Tracker,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum UiCommand {
     TogglePlayPause,
@@ -97,6 +104,7 @@ pub enum UiCommand {
     OpenFile,
     CheckPluginUpdates,
     ToggleSettings,
+    SelectTab(MainTab),
 }
 
 #[must_use]
@@ -106,4 +114,30 @@ pub fn format_time(seconds: f32) -> String {
     let mins = total / 60;
     let secs = total % 60;
     format!("{mins:02}:{secs:02}")
+}
+
+/// Returns `true` for decoder-provided master mix scope channels that should be excluded
+/// when per-voice channels are present so voices align with tracker columns and grid rows.
+#[must_use]
+pub(crate) fn is_master_channel(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("master")
+        || trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("master "))
+}
+
+/// Selects indices of per-voice scope channels, excluding master mix channels unless
+/// the decoder exposes only master output(s).
+#[must_use]
+pub(crate) fn select_voice_scope_indices(names: &[String]) -> Vec<usize> {
+    let mut indices: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| (!is_master_channel(name)).then_some(i))
+        .collect();
+    if indices.is_empty() {
+        indices.extend(0..names.len());
+    }
+    indices
 }

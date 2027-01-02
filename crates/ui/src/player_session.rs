@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use retrovert_host::ffi::playback::{
+    RVChannelDesc, RVColumnDesc, RVColumnKind, RVScrollMode, RVVizCaps,
+};
 use retrovert_host::service::{
     Setting as HostSetting, SettingSchema, TrackMetadata, Value as HostValue,
 };
@@ -12,14 +15,14 @@ use retrovert_host::visualization::{VizLayout, VizSnapshot};
 use retrovert_library::Entry;
 use retrovert_player::BackendError;
 use retrovert_plugin_catalog::Phase;
-use retrovert_present::{ScopeTrace, VuMeter};
+use retrovert_present::{GridColumn, PatternGrid, ScopeTrace, VuMeter};
 use retrovert_runtime::{
     AudioRuntime, CatalogSnapshot, InitInfo, MountedTrack, PluginSettingWrite,
     PluginSettingsModule, PluginSource as RuntimePluginSource, RuntimeConfig, RuntimeObserver,
 };
 use settings_store::{ModuleSpec, ScopeLevel, Setting, SettingValue, SettingsStore};
 
-use crate::model::TrackMeta;
+use crate::model::{TrackMeta, select_voice_scope_indices};
 
 pub use retrovert_runtime::default_catalog_root;
 
@@ -120,6 +123,14 @@ pub struct SharedAudioFrame {
     pub channel_names: Vec<String>,
     /// Per-channel VU peak levels.
     pub peaks: Vec<f32>,
+    /// Current tracker pattern window and cursor.
+    pub pattern_grid: PatternGrid,
+    /// Per-channel display labels for pattern channels.
+    pub pattern_channel_names: Vec<String>,
+    /// Column header labels for each pattern column (e.g. `Note`, `Inst`, `Vol`, `Fx`).
+    pub pattern_column_labels: Vec<String>,
+    /// Monotonic counter bumped whenever the pattern layout or cell window changes.
+    pub pattern_rev: u64,
     /// Active decoder plugin name.
     pub plugin_name: String,
     /// Count of locally discovered plugins.
@@ -154,6 +165,10 @@ impl Default for SharedAudioFrame {
             traces: Vec::new(),
             channel_names: Vec::new(),
             peaks: Vec::new(),
+            pattern_grid: PatternGrid::empty(),
+            pattern_channel_names: Vec::new(),
+            pattern_column_labels: Vec::new(),
+            pattern_rev: 0,
             plugin_name: String::new(),
             loaded_plugins: 0,
             catalog: CatalogStatus::default(),
@@ -163,6 +178,15 @@ impl Default for SharedAudioFrame {
             track_rev: 0,
             pending_plugin_settings: None,
         }
+    }
+}
+
+impl SharedAudioFrame {
+    fn clear_pattern(&mut self) {
+        self.pattern_grid = PatternGrid::empty();
+        self.pattern_channel_names.clear();
+        self.pattern_column_labels.clear();
+        self.pattern_rev = self.pattern_rev.wrapping_add(1);
     }
 }
 
@@ -282,7 +306,7 @@ impl AudioSession {
 }
 
 struct ActiveViz {
-    layout: Arc<VizLayout>,
+    scope_indices: Vec<usize>,
     vu: VuMeter,
 }
 
@@ -308,20 +332,34 @@ impl RuntimeObserver for UiObserver {
     }
 
     fn on_mounted(&mut self, track: MountedTrack) {
-        let (viz, ch_names) = if let Some(layout) = track.layout {
-            let ch_names: Vec<String> = layout
-                .scope_channels
-                .iter()
-                .map(|c| padded_str(&c.name).to_owned())
-                .collect();
-            let viz = ActiveViz {
-                layout,
-                vu: VuMeter::new(ch_names.len().max(1), VU_FALL_PER_FRAME),
+        let (viz, ch_names, pattern_grid, pattern_channel_names, pattern_column_labels) =
+            if let Some(layout) = track.layout {
+                let raw_names: Vec<String> = layout
+                    .scope_channels
+                    .iter()
+                    .map(|c| padded_str(&c.name).to_owned())
+                    .collect();
+                let scope_indices = select_voice_scope_indices(&raw_names);
+                let ch_names: Vec<String> = scope_indices
+                    .iter()
+                    .map(|&i| raw_names[i].clone())
+                    .collect();
+                let (pattern_grid, pattern_channel_names, pattern_column_labels) =
+                    build_pattern_state(&layout);
+                let viz = ActiveViz {
+                    scope_indices,
+                    vu: VuMeter::new(layout.scope_channels.len().max(1), VU_FALL_PER_FRAME),
+                };
+                (
+                    Some(viz),
+                    ch_names,
+                    pattern_grid,
+                    pattern_channel_names,
+                    pattern_column_labels,
+                )
+            } else {
+                (None, Vec::new(), PatternGrid::empty(), Vec::new(), Vec::new())
             };
-            (Some(viz), ch_names)
-        } else {
-            (None, Vec::new())
-        };
         let ch_count = ch_names.len();
         self.viz = viz;
 
@@ -351,6 +389,10 @@ impl RuntimeObserver for UiObserver {
             .collect();
         s.channel_names = ch_names;
         s.peaks = vec![0.0; ch_count];
+        s.pattern_grid = pattern_grid;
+        s.pattern_channel_names = pattern_channel_names;
+        s.pattern_column_labels = pattern_column_labels;
+        s.pattern_rev = s.pattern_rev.wrapping_add(1);
         s.plugin_name = track.plugin_name;
         s.error = None;
         s.track_meta = Some(meta);
@@ -364,6 +406,7 @@ impl RuntimeObserver for UiObserver {
         s.status = WorkerStatus::Error;
         s.has_viz_snapshot = false;
         s.track_meta = None;
+        s.clear_pattern();
         let source_desc = if s.catalog.store_enabled {
             match &s.catalog.active_generation {
                 Some(gen_id) => {
@@ -406,6 +449,7 @@ impl RuntimeObserver for UiObserver {
             trace.fill(&[]);
         }
         s.peaks.fill(0.0);
+        s.clear_pattern();
     }
 
     fn on_seeked(&mut self, _requested_ms: i64, reached_ms: Option<i64>, _plugin_name: &str) {
@@ -419,6 +463,7 @@ impl RuntimeObserver for UiObserver {
         let mut s = lock_unpoison(&self.shared);
         s.status = WorkerStatus::Finished;
         s.has_viz_snapshot = false;
+        s.clear_pattern();
     }
 
     fn on_decode_error(&mut self, err: &BackendError) {
@@ -426,6 +471,7 @@ impl RuntimeObserver for UiObserver {
         let mut s = lock_unpoison(&self.shared);
         s.status = WorkerStatus::Error;
         s.has_viz_snapshot = false;
+        s.clear_pattern();
         s.error = Some(format!("decode error: {err}"));
     }
 
@@ -441,15 +487,17 @@ impl RuntimeObserver for UiObserver {
                 s.pattern = u8::try_from(tp.pattern).unwrap_or(u8::MAX);
                 s.row = tp.row;
             }
-            let ch_count = viz.layout.scope_channels.len();
-            for ch in 0..ch_count {
-                if let Some(trace) = s.traces.get_mut(ch) {
-                    trace.fill_from(snap, ch);
-                }
-                if let Some(peak) = s.peaks.get_mut(ch) {
-                    *peak = levels.get(ch).copied().unwrap_or(0.0);
-                }
+            if s.pattern_grid.channels() > 0 && s.pattern_grid.fill_from(snap) {
+                s.pattern_rev = s.pattern_rev.wrapping_add(1);
             }
+            let frame = &mut *s;
+            remap_scope_capture(
+                &viz.scope_indices,
+                &mut frame.traces,
+                &mut frame.peaks,
+                levels,
+                |trace, src_ch| trace.fill_from(snap, src_ch),
+            );
         } else {
             let mut s = lock_unpoison(&self.shared);
             s.has_viz_snapshot = false;
@@ -551,9 +599,81 @@ fn classify_format(fmt: &str, plugin: &str) -> (String, String) {
     }
 }
 
+fn remap_scope_capture(
+    scope_indices: &[usize],
+    traces: &mut [ScopeTrace],
+    peaks: &mut [f32],
+    levels: &[f32],
+    mut fill_trace: impl FnMut(&mut ScopeTrace, usize),
+) {
+    for (dst_ch, &src_ch) in scope_indices.iter().enumerate() {
+        if let Some(trace) = traces.get_mut(dst_ch) {
+            fill_trace(trace, src_ch);
+        }
+        if let Some(peak) = peaks.get_mut(dst_ch) {
+            *peak = levels.get(src_ch).copied().unwrap_or(0.0);
+        }
+    }
+}
+
+const fn column_kind_from_raw(raw: u32) -> RVColumnKind {
+    match raw {
+        0 => RVColumnKind::Note,
+        1 => RVColumnKind::Instrument,
+        2 => RVColumnKind::Volume,
+        3 => RVColumnKind::Effect,
+        4 => RVColumnKind::Param,
+        _ => RVColumnKind::Custom,
+    }
+}
+
 fn padded_str(bytes: &[u8]) -> &str {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+fn build_pattern_state(layout: &VizLayout) -> (PatternGrid, Vec<String>, Vec<String>) {
+    let row_budget = usize::try_from(layout.config().pattern_row_budget).unwrap_or(1_024);
+    build_pattern_state_from_parts(
+        layout.caps,
+        layout.scroll_mode,
+        &layout.pattern_channels,
+        &layout.columns,
+        row_budget,
+    )
+}
+
+fn build_pattern_state_from_parts(
+    caps: u32,
+    scroll_mode: RVScrollMode,
+    pattern_channels: &[RVChannelDesc],
+    columns: &[RVColumnDesc],
+    row_budget: usize,
+) -> (PatternGrid, Vec<String>, Vec<String>) {
+    if caps & RVVizCaps::PATTERN_CELLS == 0
+        || scroll_mode == RVScrollMode::PerChannel
+        || pattern_channels.is_empty()
+        || columns.is_empty()
+    {
+        return (PatternGrid::empty(), Vec::new(), Vec::new());
+    }
+    let grid_columns: Vec<GridColumn> = columns
+        .iter()
+        .map(|col| GridColumn {
+            width: col.char_width.max(1),
+            kind: column_kind_from_raw(col.kind),
+        })
+        .collect();
+    let column_labels: Vec<String> = columns
+        .iter()
+        .map(|col| padded_str(&col.label).to_owned())
+        .collect();
+    let channel_names: Vec<String> = pattern_channels
+        .iter()
+        .map(|ch| padded_str(&ch.name).to_owned())
+        .collect();
+    let grid = PatternGrid::new(channel_names.len(), &grid_columns, row_budget);
+    (grid, channel_names, column_labels)
 }
 
 /// Converts a `retrovert-host` playback plugin setting schema into a `settings-store` row.
@@ -766,6 +886,132 @@ mod tests {
         lock_unpoison(&shared).has_viz_snapshot = true;
         observer.on_finished();
         assert!(!lock_unpoison(&shared).has_viz_snapshot);
+    }
+
+    #[test]
+    fn ui_observer_clears_pattern_grid_on_stop_and_finish() {
+        let cols = [GridColumn {
+            width: 3,
+            kind: RVColumnKind::Note,
+        }];
+        let shared = Arc::new(Mutex::new(SharedAudioFrame {
+            pattern_grid: PatternGrid::new(4, &cols, 16),
+            pattern_channel_names: vec!["Ch 1".to_owned()],
+            pattern_column_labels: vec!["Note".to_owned()],
+            pattern_rev: 1,
+            ..SharedAudioFrame::default()
+        }));
+        let mut observer = UiObserver {
+            shared: Arc::clone(&shared),
+            viz: None,
+        };
+
+        observer.on_stopped();
+        {
+            let s = lock_unpoison(&shared);
+            assert_eq!(s.pattern_grid.channels(), 0);
+            assert_eq!(s.pattern_channel_names, [] as [&str; 0]);
+            assert_eq!(s.pattern_column_labels, [] as [&str; 0]);
+            assert_eq!(s.pattern_rev, 2);
+        }
+
+        {
+            let mut s = lock_unpoison(&shared);
+            s.pattern_grid = PatternGrid::new(2, &cols, 8);
+            s.pattern_channel_names = vec!["Ch 1".to_owned(), "Ch 2".to_owned()];
+        }
+        observer.on_finished();
+        {
+            let s = lock_unpoison(&shared);
+            assert_eq!(s.pattern_grid.channels(), 0);
+            assert_eq!(s.pattern_channel_names, [] as [&str; 0]);
+            assert_eq!(s.pattern_rev, 3);
+        }
+    }
+
+    #[test]
+    fn build_pattern_state_guards_caps_and_per_channel_scroll_mode() {
+        let mut ch_name = [0u8; 24];
+        ch_name[..4].copy_from_slice(b"Ch 1");
+        let channels = [RVChannelDesc {
+            name: ch_name,
+            scope_width: 1,
+        }];
+        let mut note_lbl = [0u8; 16];
+        note_lbl[..4].copy_from_slice(b"Note");
+        let columns = [
+            RVColumnDesc {
+                label: note_lbl,
+                char_width: 0,
+                kind: 0,
+            },
+            RVColumnDesc {
+                label: [0; 16],
+                char_width: 3,
+                kind: 99,
+            },
+        ];
+
+        // Missing PATTERN_CELLS cap yields an empty grid.
+        let (no_cap, _, _) = build_pattern_state_from_parts(
+            RVVizCaps::SCOPE,
+            RVScrollMode::Synchronized,
+            &channels,
+            &columns,
+            64,
+        );
+        assert_eq!(no_cap.channels(), 0);
+
+        // PerChannel scroll mode is rejected until per-channel cursors are rendered.
+        let (per_ch, _, _) = build_pattern_state_from_parts(
+            RVVizCaps::PATTERN_CELLS,
+            RVScrollMode::PerChannel,
+            &channels,
+            &columns,
+            64,
+        );
+        assert_eq!(per_ch.channels(), 0);
+
+        // Synchronized layout builds the grid, clamping zero char_width and mapping unknown kind.
+        let (grid, ch_names, col_labels) = build_pattern_state_from_parts(
+            RVVizCaps::PATTERN_CELLS,
+            RVScrollMode::Synchronized,
+            &channels,
+            &columns,
+            64,
+        );
+        assert_eq!(grid.channels(), 1);
+        assert_eq!(grid.columns()[0].width, 1);
+        assert_eq!(grid.columns()[0].kind, RVColumnKind::Note);
+        assert_eq!(grid.columns()[1].width, 3);
+        assert_eq!(grid.columns()[1].kind, RVColumnKind::Custom);
+        assert_eq!(ch_names, vec!["Ch 1"]);
+        assert_eq!(col_labels, vec!["Note", ""]);
+    }
+
+    #[test]
+    fn remap_scope_capture_skips_leading_master_channel() {
+        let raw_names = vec![
+            "Master".to_owned(),
+            "Channel 1".to_owned(),
+            "Channel 2".to_owned(),
+        ];
+        let indices = select_voice_scope_indices(&raw_names);
+        assert_eq!(indices, vec![1, 2]);
+
+        let raw_samples: [&[f32]; 3] = [&[0.9, -0.9], &[0.25, -0.25], &[0.5, -0.5]];
+        let raw_levels = [0.95_f32, 0.30, 0.60];
+        let mut traces = vec![ScopeTrace::new(4), ScopeTrace::new(4)];
+        let mut peaks = vec![0.0_f32; 2];
+
+        remap_scope_capture(&indices, &mut traces, &mut peaks, &raw_levels, |t, src| {
+            t.fill(raw_samples[src]);
+        });
+
+        assert!((peaks[0] - 0.30).abs() < f32::EPSILON);
+        assert!((peaks[1] - 0.60).abs() < f32::EPSILON);
+        assert!((traces[0].points()[0].y - 0.25).abs() < f32::EPSILON);
+        assert!((traces[1].points()[0].y - 0.50).abs() < f32::EPSILON);
     }
 
     fn sample_plugin_module() -> PluginSettingsModule {
