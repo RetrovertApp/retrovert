@@ -73,7 +73,29 @@ jobs:
       # is running from, against a committed lockfile — without a shared build
       # cache, so the binary handed the channel's private keys is built cleanly
       # from the reviewed source alongside the anchor it uses.
-      - run: cargo build --release --locked --package retrovert-publish --bin retrovert-publish
+      # Build from an isolated crates/{publish,tuf} subset workspace so unrelated
+      # workspace members (e.g. UI crates referencing ../../msg) cannot break
+      # signing, while verifying no package/version/checksum absent from the
+      # committed Cargo.lock is introduced.
+      - name: Build retrovert-publish
+        run: |
+          set -euo pipefail
+          rm -rf .publish-ws
+          mkdir -p .publish-ws/crates
+          cp -a crates/publish crates/tuf .publish-ws/crates/
+          cp -a Cargo.lock .publish-ws/Cargo.lock
+          python3 - Cargo.toml .publish-ws/Cargo.toml <<'EOF'
+          import re, sys
+          src = open(sys.argv[1]).read()
+          src = re.sub(r'members\s*=\s*\[.*?\]', 'members = ["crates/publish", "crates/tuf"]', src, count=1, flags=re.S)
+          src = "\n".join(line for line in src.splitlines() if not re.search(r'path\s*=\s*"\.\./\.\./msg/', line)) + "\n"
+          open(sys.argv[2], "w").write(src)
+          EOF
+          cargo build --release --manifest-path .publish-ws/Cargo.toml --package retrovert-publish --bin retrovert-publish --target-dir target
+          if comm -13 <(grep -E '^(name|version|checksum) = ' Cargo.lock | sort -u) <(grep -E '^(name|version|checksum) = ' .publish-ws/Cargo.lock | sort -u) | grep -q .; then
+            echo "::error::signer build introduced dependency entries not in the committed Cargo.lock"
+            exit 1
+          fi
 
       - name: Assemble a workspace holding only the online keys
         env:
