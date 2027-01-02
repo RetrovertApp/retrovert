@@ -5,7 +5,8 @@
 use retrovert_messages::{RequestViz, ScopeChannelView, VizFrame};
 use retrovert_ui_service::{
     UiAxisLine, UiBundle, UiCanvasConfig, UiContainerConfig, UiFontRole, UiLayoutDirection,
-    UiPalette, UiPanelConfig, UiPoint, UiRect, UiSizeMode, UiStroke, UiTextConfig,
+    UiPalette, UiPanelConfig, UiPoint, UiRect, UiScrollAreaConfig, UiSizeMode, UiStroke,
+    UiTextConfig,
 };
 use retrovert_view_api::{
     ServiceHandle, Services, SettingDesc, SettingsFacade, SettingsService, View, ViewSession,
@@ -20,10 +21,16 @@ const SETTING_TRACE_WIDTH: &str = "trace_width";
 const SETTING_ROW_HEIGHT: &str = "row_height";
 const SETTING_SHOW_PEAKS: &str = "show_peaks";
 
-const DEFAULT_MAX_VISIBLE_VOICES: usize = 4;
-const MAX_VOICES_RANGE: (i32, i32) = (1, 8);
+const DEFAULT_MAX_VISIBLE_VOICES: usize = 0;
+const MAX_VOICES_RANGE: (i32, i32) = (0, 64);
+const SCOPES_COLUMNS: usize = 4;
+const SCOPES_GRID_GAP: f32 = 12.0;
 const DEFAULT_SCOPES_ROW_HEIGHT: f32 = 248.0;
 const ROW_HEIGHT_RANGE: (f32, f32) = (140.0, 420.0);
+const MIN_MULTI_ROW_CARD_H: f32 = 112.0;
+const COMPACT_CARD_THRESHOLD: f32 = 150.0;
+const CARD_HEADER_EST_H: f32 = 15.0;
+const CARD_FOOTER_EST_H: f32 = 14.0;
 const FALLBACK_SCOPE_W: f32 = 260.0;
 const FALLBACK_SCOPE_H: f32 = 160.0;
 const PEAK_BAR_W: f32 = 42.0;
@@ -87,10 +94,10 @@ impl ScopesPluginView {
             SettingDesc::int(
                 SETTING_MAX_VOICES,
                 "Visible Voices",
-                i32::try_from(DEFAULT_MAX_VISIBLE_VOICES).unwrap_or(4),
+                i32::try_from(DEFAULT_MAX_VISIBLE_VOICES).unwrap_or(0),
                 Some(MAX_VOICES_RANGE),
             )
-            .desc("Maximum number of oscilloscope voice cards displayed side by side.")
+            .desc("Maximum number of oscilloscope voice cards displayed (0 shows all voices).")
             .group("Layout"),
             SettingDesc::float(
                 SETTING_ROW_HEIGHT,
@@ -291,6 +298,7 @@ impl ScopesPluginView {
         ctx: &retrovert_ui_service::UiContext<'_>,
         idx: usize,
         channel: ScopeChannelView<'_>,
+        card_h: f32,
     ) {
         let color = voice_color(&ctx.palette, idx);
         let scope_id = format!("voice_scope_{idx}");
@@ -300,14 +308,17 @@ impl ScopesPluginView {
         } else {
             0.0
         };
+        let compact = card_h < COMPACT_CARD_THRESHOLD;
+        let (padding, gap) = if compact { (8.0, 4.0) } else { (12.0, 8.0) };
+        let fallback_h = estimate_canvas_height(card_h, padding, gap, self.config.show_peaks);
 
         ctx.core.panel(
             UiPanelConfig {
                 direction: UiLayoutDirection::Column as u32,
                 width_mode: UiSizeMode::Grow as u32,
                 height_mode: UiSizeMode::Grow as u32,
-                padding: 12.0,
-                gap: 8.0,
+                padding,
+                gap,
                 bg_rgba: ctx.palette.surface_elevated,
                 border_rgba: ctx.palette.border,
                 corner_radius: 8.0,
@@ -332,7 +343,7 @@ impl ScopesPluginView {
                         let h = if input.height > 1.0 {
                             input.height
                         } else {
-                            FALLBACK_SCOPE_H
+                            fallback_h
                         };
                         self.draw_scope_trace(ctx, &channel, w, h, color);
                     },
@@ -340,6 +351,53 @@ impl ScopesPluginView {
 
                 if self.config.show_peaks {
                     Self::draw_card_footer(ctx, idx, clamped_peak);
+                }
+            },
+        );
+    }
+
+    fn draw_scope_rows<'a>(
+        &mut self,
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        channels: msg::ArrayView<'a, ScopeChannelView<'a>>,
+        channel_count: usize,
+        layout: GridLayout,
+    ) {
+        for row in 0..layout.rows {
+            let start = row * layout.cols;
+            let end = (start + layout.cols).min(channel_count);
+            self.draw_scope_row(ctx, channels, start, end, layout.cols, layout.card_h);
+        }
+    }
+
+    fn draw_scope_row<'a>(
+        &mut self,
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        channels: msg::ArrayView<'a, ScopeChannelView<'a>>,
+        start: usize,
+        end: usize,
+        cols: usize,
+        card_h: f32,
+    ) {
+        ctx.core.panel(
+            UiPanelConfig {
+                direction: UiLayoutDirection::Row as u32,
+                width_mode: UiSizeMode::Grow as u32,
+                height_mode: UiSizeMode::Fixed as u32,
+                height: card_h,
+                gap: SCOPES_GRID_GAP,
+                padding: 0.0,
+                ..UiPanelConfig::default()
+            },
+            || {
+                for idx in start..end {
+                    if let Some(ch) = channels.get(idx) {
+                        self.draw_voice_card(ctx, idx, ch, card_h);
+                    }
+                }
+                let rendered = end.saturating_sub(start);
+                for _ in rendered..cols {
+                    ctx.core.flex_spacer();
                 }
             },
         );
@@ -423,29 +481,50 @@ impl View for ScopesPluginView {
         let ctx = self.ui.borrow(session);
         let viz = session.latest::<VizFrame>();
         let channel_count = viz.as_ref().map_or(0, |frame| {
-            frame.channels().len().min(self.config.max_visible_voices)
+            let total = frame.channels().len();
+            if self.config.max_visible_voices == 0 {
+                total
+            } else {
+                total.min(self.config.max_visible_voices)
+            }
         });
 
         if let Some(frame) = viz.filter(|_| channel_count > 0) {
-            ctx.core.panel(
-                UiPanelConfig {
-                    direction: UiLayoutDirection::Row as u32,
-                    width_mode: UiSizeMode::Grow as u32,
-                    height_mode: UiSizeMode::Fixed as u32,
-                    height: self.config.row_height,
-                    gap: 12.0,
-                    padding: 0.0,
-                    ..UiPanelConfig::default()
-                },
-                || {
-                    let channels = frame.channels();
-                    for idx in 0..channel_count {
-                        if let Some(ch) = channels.get(idx) {
-                            self.draw_voice_card(&ctx, idx, ch);
-                        }
-                    }
-                },
-            );
+            let channels = frame.channels();
+            let layout = compute_grid_layout(channel_count, self.config.row_height);
+            if layout.rows == 1 {
+                self.draw_scope_row(&ctx, channels, 0, channel_count, layout.cols, layout.card_h);
+            } else if layout.scrollable {
+                ctx.core.scroll_area(
+                    UiScrollAreaConfig {
+                        width_mode: UiSizeMode::Grow as u32,
+                        height_mode: UiSizeMode::Fixed as u32,
+                        height: self.config.row_height,
+                        gap: SCOPES_GRID_GAP,
+                        padding: 0.0,
+                        show_scrollbar: true,
+                        ..UiScrollAreaConfig::default()
+                    },
+                    || {
+                        self.draw_scope_rows(&ctx, channels, channel_count, layout);
+                    },
+                );
+            } else {
+                ctx.core.panel(
+                    UiPanelConfig {
+                        direction: UiLayoutDirection::Column as u32,
+                        width_mode: UiSizeMode::Grow as u32,
+                        height_mode: UiSizeMode::Fixed as u32,
+                        height: self.config.row_height,
+                        gap: SCOPES_GRID_GAP,
+                        padding: 0.0,
+                        ..UiPanelConfig::default()
+                    },
+                    || {
+                        self.draw_scope_rows(&ctx, channels, channel_count, layout);
+                    },
+                );
+            }
         } else {
             self.draw_empty_state(&ctx);
         }
@@ -455,6 +534,54 @@ impl View for ScopesPluginView {
         if let Some(handle) = self.settings {
             self.config = Self::read_config(session.service(&handle));
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridLayout {
+    cols: usize,
+    rows: usize,
+    card_h: f32,
+    scrollable: bool,
+}
+
+fn compute_grid_layout(channel_count: usize, strip_h: f32) -> GridLayout {
+    if channel_count <= SCOPES_COLUMNS {
+        return GridLayout {
+            cols: channel_count.max(1),
+            rows: 1,
+            card_h: strip_h,
+            scrollable: false,
+        };
+    }
+    let rows = channel_count.div_ceil(SCOPES_COLUMNS);
+    #[allow(clippy::cast_precision_loss)]
+    let fit_h = (strip_h - SCOPES_GRID_GAP * (rows - 1) as f32) / rows as f32;
+    if fit_h >= MIN_MULTI_ROW_CARD_H {
+        GridLayout {
+            cols: SCOPES_COLUMNS,
+            rows,
+            card_h: fit_h,
+            scrollable: false,
+        }
+    } else {
+        GridLayout {
+            cols: SCOPES_COLUMNS,
+            rows,
+            card_h: MIN_MULTI_ROW_CARD_H,
+            scrollable: true,
+        }
+    }
+}
+
+fn estimate_canvas_height(card_h: f32, padding: f32, gap: f32, show_peaks: bool) -> f32 {
+    let chrome_gaps = if show_peaks { 2.0 } else { 1.0 };
+    let footer = if show_peaks { CARD_FOOTER_EST_H } else { 0.0 };
+    let est = card_h - padding * 2.0 - gap * chrome_gaps - CARD_HEADER_EST_H - footer;
+    if est.is_finite() && est > 1.0 {
+        est
+    } else {
+        FALLBACK_SCOPE_H
     }
 }
 
@@ -508,6 +635,8 @@ mod tests {
         vlines: usize,
         fill_rects: Vec<(f32, f32)>,
         canvas_ids: Vec<String>,
+        scroll_begins: usize,
+        flex_spacers: usize,
     }
 
     struct RecordingCore(Rc<RefCell<RecordedDraw>>);
@@ -556,12 +685,16 @@ mod tests {
         fn end_column(&mut self) {}
         fn begin_panel(&mut self, _: UiPanelConfig) {}
         fn end_panel(&mut self) {}
-        fn begin_scroll_area(&mut self, _: UiScrollAreaConfig) {}
+        fn begin_scroll_area(&mut self, _: UiScrollAreaConfig) {
+            self.0.borrow_mut().scroll_begins += 1;
+        }
         fn end_scroll_area(&mut self) {}
         fn begin_overlay_drawer(&mut self, _: UiOverlayDrawerConfig) {}
         fn end_overlay_drawer(&mut self) {}
         fn spacer(&mut self) {}
-        fn flex_spacer(&mut self) {}
+        fn flex_spacer(&mut self) {
+            self.0.borrow_mut().flex_spacers += 1;
+        }
         fn separator(&mut self) {}
         fn palette(&mut self) -> UiPalette {
             DARK_PALETTE
@@ -713,7 +846,7 @@ mod tests {
                 assert_eq!(drawn.polylines.len(), 0);
             }
 
-            // Frame 2: publish 6 channels; view should cap to MAX_VISIBLE_VOICES (4).
+            // Frame 2: publish 6 channels; default (0 = unlimited) should render all 6.
             let mut traces = Vec::with_capacity(6);
             let mut names = Vec::with_capacity(6);
             let mut peaks = Vec::with_capacity(6);
@@ -740,18 +873,20 @@ mod tests {
             assert!(session.viz_demanded());
             let drawn = log.borrow();
             let lens: Vec<usize> = drawn.polylines.iter().map(Vec::len).collect();
-            assert_eq!(lens, vec![4, 4, 4, 4]);
+            assert_eq!(lens, vec![4, 4, 4, 4, 4, 4]);
             assert!(drawn.texts.iter().any(|t| t == "VOICE 1"));
-            assert!(drawn.texts.iter().any(|t| t == "VOICE 4"));
-            assert!(!drawn.texts.iter().any(|t| t == "VOICE 5"));
+            assert!(drawn.texts.iter().any(|t| t == "VOICE 6"));
             assert!(drawn.texts.iter().any(|t| t == "CH1"));
+            assert!(drawn.texts.iter().any(|t| t == "CH6"));
             assert!(drawn.texts.iter().any(|t| t == "PEAK  75%"));
             assert!(drawn.texts.iter().any(|t| t == "PEAK   0%"));
-            // Only voice 0 has peak > 0.01, so 4 background tracks + 1 lit bar = 5 rects.
-            assert_eq!(drawn.fill_rects.len(), 5);
-            assert_eq!(drawn.canvas_ids.len(), 8);
-            assert_eq!(drawn.hlines, 4 * (DEFAULT_GRID_DIVISIONS as usize - 1));
-            assert_eq!(drawn.vlines, 4 * (DEFAULT_GRID_DIVISIONS as usize - 1));
+            // Only voice 0 has peak > 0.01, so 6 background tracks + 1 lit bar = 7 rects.
+            assert_eq!(drawn.fill_rects.len(), 7);
+            assert_eq!(drawn.canvas_ids.len(), 12);
+            assert_eq!(drawn.hlines, 6 * (DEFAULT_GRID_DIVISIONS as usize - 1));
+            assert_eq!(drawn.vlines, 6 * (DEFAULT_GRID_DIVISIONS as usize - 1));
+            // 6 headers + 6 footers + 2 trailing placeholders in row 2 of 4 columns.
+            assert_eq!(drawn.flex_spacers, 14);
         });
     }
 
@@ -811,9 +946,10 @@ mod tests {
             unsafe { session.run_view(&mut view, owner) };
             let drawn = log.borrow();
             assert_eq!(drawn.polylines.len(), 1);
+            let expected_h = estimate_canvas_height(DEFAULT_SCOPES_ROW_HEIGHT, 12.0, 8.0, true);
             for &(x, y) in &drawn.polylines[0] {
                 assert!(x.is_finite() && (0.0..=FALLBACK_SCOPE_W).contains(&x));
-                assert!(y.is_finite() && (0.0..=FALLBACK_SCOPE_H).contains(&y));
+                assert!(y.is_finite() && (0.0..=expected_h).contains(&y));
             }
             // 2 cards * 3 grid hlines + 1 flatline hline for channel 0.
             assert_eq!(drawn.hlines, 2 * (DEFAULT_GRID_DIVISIONS as usize - 1) + 1);
@@ -911,6 +1047,78 @@ mod tests {
             assert_eq!(drawn.vlines, 0);
             assert_eq!(drawn.fill_rects, [] as [(f32, f32); 0]);
             assert!(!drawn.texts.iter().any(|t| t.starts_with("PEAK")));
+        });
+    }
+
+    #[test]
+    fn grid_layout_wraps_multi_row_and_scrolls_when_dense() {
+        let single = compute_grid_layout(3, DEFAULT_SCOPES_ROW_HEIGHT);
+        assert_eq!(single.rows, 1);
+        assert_eq!(single.cols, 3);
+        assert!(!single.scrollable);
+        assert!((single.card_h - DEFAULT_SCOPES_ROW_HEIGHT).abs() < f32::EPSILON);
+
+        let seven = compute_grid_layout(7, DEFAULT_SCOPES_ROW_HEIGHT);
+        assert_eq!(seven.rows, 2);
+        assert_eq!(seven.cols, SCOPES_COLUMNS);
+        assert!(!seven.scrollable);
+        assert!((seven.card_h - 118.0).abs() < f32::EPSILON);
+
+        let twenty_six = compute_grid_layout(26, DEFAULT_SCOPES_ROW_HEIGHT);
+        assert_eq!(twenty_six.rows, 7);
+        assert_eq!(twenty_six.cols, SCOPES_COLUMNS);
+        assert!(twenty_six.scrollable);
+        assert!((twenty_six.card_h - MIN_MULTI_ROW_CARD_H).abs() < f32::EPSILON);
+
+        // Single-row estimated canvas height matches measured GPU layout (~179px).
+        let single_est = estimate_canvas_height(DEFAULT_SCOPES_ROW_HEIGHT, 12.0, 8.0, true);
+        assert!((single_est - 179.0).abs() <= 1.0);
+        // Compact multi-row canvas height stays well inside the card.
+        let compact_est = estimate_canvas_height(118.0, 8.0, 4.0, true);
+        assert!((compact_est - 65.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn scopes_plugin_view_renders_all_26_channels_in_scrollable_grid() {
+        let host = HostServices::new();
+        let log = Rc::new(RefCell::new(RecordedDraw::default()));
+        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
+        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
+
+        host.with_get_service(|fallback_get, fallback_ctx| {
+            // SAFETY: adapters live for the entire closure.
+            let mut rec = unsafe {
+                RecordingHost {
+                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
+                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
+                    fallback_get,
+                    fallback_ctx,
+                }
+            };
+            let owner = NonZeroU64::new(5).unwrap_or(NonZeroU64::MIN);
+            // SAFETY: `rec` and `host` stay live until `view` drops.
+            let services =
+                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
+            let Some(mut view) = ScopesPluginView::create(&services) else {
+                panic!("ScopesPluginView::create returned None");
+            };
+            let mut session = SessionBridge::new();
+            session.publish::<VizFrame>(|b| {
+                VizFrame::write(b).channels(26, |idx, mut ch| {
+                    let name = format!("Ch {}", idx + 1);
+                    ch.name(&name).peak(0.25).samples(&[0.0, 0.5, -0.5]);
+                });
+            });
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
+
+            let drawn = log.borrow();
+            assert_eq!(drawn.scroll_begins, 1);
+            assert_eq!(drawn.polylines.len(), 26);
+            assert!(drawn.texts.iter().any(|t| t == "VOICE 1"));
+            assert!(drawn.texts.iter().any(|t| t == "VOICE 26"));
+            // 26 headers + 26 footers + 2 trailing placeholders in row 7 of 4 columns.
+            assert_eq!(drawn.flex_spacers, 54);
         });
     }
 }

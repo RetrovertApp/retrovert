@@ -1,6 +1,6 @@
 use flowi::{
     Item, ItemFlags, Layout, LayoutConfig, LayoutSizing, LayoutSizingAxis, Painter, PolyPoint,
-    PolylineFlags, PolylineStyle, Stroke, UiInput, fixed,
+    PolylineFlags, PolylineStyle, Stroke, UiInput, element_state, fixed,
 };
 use retrovert_ui_service::host::UiCanvasHost;
 use retrovert_ui_service::sys::{
@@ -27,9 +27,34 @@ fn axis_px(px: f32) -> LayoutSizingAxis {
     }
 }
 
+fn canvas_item_flags(in_scroll_area: bool) -> ItemFlags {
+    let base = ItemFlags::CLICKABLE
+        | ItemFlags::DOUBLE_CLICK
+        | ItemFlags::RIGHT_CLICK
+        | ItemFlags::DRAGGABLE;
+    if in_scroll_area {
+        base
+    } else {
+        base | ItemFlags::SCROLL_TARGET
+    }
+}
+
+fn center_hairline_coord(coord: f32) -> f32 {
+    if coord >= 0.0 {
+        (coord - 0.5).max(0.0)
+    } else {
+        coord - 0.5
+    }
+}
+
 impl UiCanvasHost for CanvasHost {
     fn begin_canvas(&mut self, id: &str, config: UiCanvasConfig) -> UiCanvasInput {
-        self.state.0.borrow_mut().scopes.push(ScopeKind::Canvas);
+        let in_scroll_area = {
+            let mut st = self.state.0.borrow_mut();
+            let in_scroll = st.scopes.contains(&ScopeKind::ScrollArea);
+            st.scopes.push(ScopeKind::Canvas);
+            in_scroll
+        };
         let interactive = !id.is_empty();
         let scoped = if interactive {
             Some(self.state.0.borrow_mut().next_id("canvas", id))
@@ -61,7 +86,9 @@ impl UiCanvasHost for CanvasHost {
             ..UiCanvasInput::default()
         };
         if let Some(ref scoped_id) = scoped {
-            let elem = UiInput::get_element_state(scoped_id.as_str());
+            // `UiInput::get_element_state` returns raw physical px, while `Painter` scales
+            // logical px by `ui_scale`; `flowi::element_state` normalises to logical px.
+            let elem = element_state(scoped_id.as_str());
             if elem.found {
                 out.width = elem.size.x;
                 out.height = elem.size.y;
@@ -72,14 +99,7 @@ impl UiCanvasHost for CanvasHost {
             let wheel = UiInput::mouse_wheel_delta(scoped_id.as_str());
             out.wheel_dx = wheel.x;
             out.wheel_dy = wheel.y;
-            let state = Item::behavior(
-                scoped_id.as_str(),
-                ItemFlags::CLICKABLE
-                    | ItemFlags::DOUBLE_CLICK
-                    | ItemFlags::RIGHT_CLICK
-                    | ItemFlags::DRAGGABLE
-                    | ItemFlags::SCROLL_TARGET,
-            );
+            let state = Item::behavior(scoped_id.as_str(), canvas_item_flags(in_scroll_area));
             out.hovered = state.hovered;
             out.clicked = state.clicked;
             out.right_clicked = state.right_clicked;
@@ -109,11 +129,25 @@ impl UiCanvasHost for CanvasHost {
     }
 
     fn hline(&mut self, line: UiAxisLine) {
-        Painter::hline(line.x, line.y, line.length, unpack_rgba(line.color_rgba));
+        // `flowi::Painter::hline` snaps the rect's top edge to whole device pixels; shifting by
+        // half a logical pixel centers the hairline on `line.y` to match `Painter::polyline`.
+        Painter::hline(
+            line.x,
+            center_hairline_coord(line.y),
+            line.length,
+            unpack_rgba(line.color_rgba),
+        );
     }
 
     fn vline(&mut self, line: UiAxisLine) {
-        Painter::vline(line.x, line.y, line.length, unpack_rgba(line.color_rgba));
+        // `flowi::Painter::vline` snaps the rect's left edge to whole device pixels; shifting by
+        // half a logical pixel centers the hairline on `line.x`.
+        Painter::vline(
+            center_hairline_coord(line.x),
+            line.y,
+            line.length,
+            unpack_rgba(line.color_rgba),
+        );
     }
 
     unsafe fn polyline(&mut self, points: *const UiPoint, points_size: u32, stroke: UiStroke) {
@@ -154,5 +188,25 @@ impl UiCanvasHost for CanvasHost {
         _pixels: *const u8,
         _pixels_size: u32,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn center_hairline_coord_centers_on_axis_without_clamping_offscreen_negative() {
+        assert!((center_hairline_coord(0.0) - 0.0).abs() < f32::EPSILON);
+        assert!((center_hairline_coord(0.25) - 0.0).abs() < f32::EPSILON);
+        assert!((center_hairline_coord(223.5) - 223.0).abs() < f32::EPSILON);
+        assert!((center_hairline_coord(-20.0) - (-20.5)).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn canvas_item_flags_omits_scroll_target_inside_scroll_area() {
+        assert!(canvas_item_flags(false).contains(ItemFlags::SCROLL_TARGET));
+        assert!(!canvas_item_flags(true).contains(ItemFlags::SCROLL_TARGET));
+        assert!(canvas_item_flags(true).contains(ItemFlags::CLICKABLE));
     }
 }
