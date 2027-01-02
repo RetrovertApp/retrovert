@@ -1,12 +1,11 @@
 use flowi::{
-    BorderWidthConfig, Color, CornerRadius, Image, Item, ItemFlags, LayoutAlignmentX,
-    LayoutAlignmentY, LayoutBorder, LayoutChildAlignment, LayoutConfig, LayoutDirection,
-    LayoutPadding, LayoutSizing, Painter, PainterImage, UiInput, element_state, fit, fixed, grow,
+    BorderWidthConfig, Color, Item, ItemFlags, LayoutAlignmentX, LayoutAlignmentY, LayoutBorder,
+    LayoutChildAlignment, LayoutConfig, LayoutDirection, LayoutPadding, LayoutSizing, Painter,
+    UiInput, element_state, fit, fixed, grow,
 };
 
-use crate::assets::CoverAssets;
 use crate::font::UiFonts;
-use crate::model::{NowPlayingLayout, RepeatMode, ThemeKind, UiCommand, UiSnapshot, format_time};
+use crate::model::{RepeatMode, UiCommand, UiSnapshot, format_time};
 use crate::player_session::{CatalogPhase, CatalogStatus};
 use crate::theme::Palette;
 use crate::views::{
@@ -70,9 +69,6 @@ pub fn draw_top_bar(
                 || {
                     draw_nav_tab("NOW PLAYING", true, p, fonts);
                     draw_nav_tab("TRACKER", false, p, fonts);
-                    draw_nav_tab("BROWSE", false, p, fonts);
-                    draw_nav_tab("INSTRUMENTS", false, p, fonts);
-                    draw_nav_tab("SCOPES", false, p, fonts);
                 },
             );
 
@@ -247,174 +243,15 @@ fn draw_nav_tab(label: &str, active: bool, p: &Palette, fonts: &UiFonts) {
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn draw_sub_bar(
-    snap: &UiSnapshot,
-    p: &Palette,
-    fonts: &UiFonts,
-    commands: &mut Vec<UiCommand>,
-) {
-    container_auto(
-        LayoutConfig {
-            direction: LayoutDirection::LeftToRight,
-            sizing: LayoutSizing {
-                width: grow!(),
-                height: fixed!(38.0),
-            },
-            padding: LayoutPadding {
-                left: 16,
-                right: 16,
-                top: 0,
-                bottom: 0,
-            },
-            child_gap: 14,
-            child_alignment: LayoutChildAlignment {
-                x: LayoutAlignmentX::Left,
-                y: LayoutAlignmentY::Center,
-            },
-            color: p.subbar,
-            border: LayoutBorder::solid(
-                p.border_subtle,
-                BorderWidthConfig {
-                    bottom: 1,
-                    ..BorderWidthConfig::NONE
-                },
-            ),
-            ..LayoutConfig::default()
-        },
-        || {
-            text_ui("< Back to library", fonts.ui, 12, p.text_secondary);
-            text_tracked("LAYOUT", fonts.mono, 10, p.text_muted, 1);
-
-            container_auto(
-                LayoutConfig {
-                    direction: LayoutDirection::LeftToRight,
-                    sizing: LayoutSizing {
-                        width: fit!(),
-                        height: fit!(),
-                    },
-                    padding: LayoutPadding::from(2),
-                    child_gap: 2,
-                    color: p.card,
-                    radius: CornerRadius::uniform(6.0),
-                    border: LayoutBorder::solid(p.border_subtle, BorderWidthConfig::all(1)),
-                    ..LayoutConfig::default()
-                },
-                || {
-                    let layouts = [
-                        ("layout_stage", "Stage", NowPlayingLayout::Stage),
-                        ("layout_wide", "Widescreen", NowPlayingLayout::Widescreen),
-                        ("layout_cockpit", "Cockpit", NowPlayingLayout::Cockpit),
-                        ("layout_sleeve", "Sleeve", NowPlayingLayout::Sleeve),
-                    ];
-                    for (id, label, kind) in layouts {
-                        let active = snap.layout == kind;
-                        let (bg, border, fg) = if active {
-                            (p.accent_soft, p.accent, p.accent)
-                        } else {
-                            (Color::TRANSPARENT, Color::TRANSPARENT, p.text_muted)
-                        };
-                        if clickable_pill(
-                            id,
-                            label,
-                            PillStyle {
-                                font: fonts.ui,
-                                font_size: 11,
-                                bg,
-                                border,
-                                text_color: fg,
-                                pad_h: 9,
-                                pad_v: 4,
-                                radius: 4.0,
-                            },
-                        ) {
-                            commands.push(UiCommand::SetLayout(kind));
-                        }
-                    }
-                },
-            );
-
-            spacer_grow();
-
-            if let Some(msg) = &snap.status_message {
-                text_ui(msg, fonts.mono, 10, p.loop_marker);
-            }
-
-            container_auto(
-                LayoutConfig {
-                    direction: LayoutDirection::LeftToRight,
-                    sizing: LayoutSizing {
-                        width: fit!(),
-                        height: fit!(),
-                    },
-                    padding: LayoutPadding::from(2),
-                    child_gap: 2,
-                    color: p.card,
-                    radius: CornerRadius::uniform(6.0),
-                    border: LayoutBorder::solid(p.border_subtle, BorderWidthConfig::all(1)),
-                    ..LayoutConfig::default()
-                },
-                || {
-                    let themes = [
-                        ("theme_modern", "Modern", ThemeKind::Modern),
-                        ("theme_amber", "Retro Amber", ThemeKind::RetroAmber),
-                        ("theme_ft2", "Retro FT2", ThemeKind::RetroFt2),
-                    ];
-                    for (id, label, kind) in themes {
-                        let active = snap.theme == kind;
-                        let (bg, border, fg) = if active {
-                            (p.accent_soft, p.accent, p.accent)
-                        } else {
-                            (Color::TRANSPARENT, Color::TRANSPARENT, p.text_muted)
-                        };
-                        if clickable_pill(
-                            id,
-                            label,
-                            PillStyle {
-                                font: fonts.ui,
-                                font_size: 11,
-                                bg,
-                                border,
-                                text_color: fg,
-                                pad_h: 9,
-                                pad_v: 4,
-                                radius: 4.0,
-                            },
-                        ) {
-                            commands.push(UiCommand::SetTheme(kind));
-                        }
-                    }
-                },
-            );
-
-            let _ = clickable_pill(
-                "sub_tracker_btn",
-                "Tracker",
-                PillStyle {
-                    font: fonts.ui,
-                    font_size: 11,
-                    bg: p.card_elevated,
-                    border: p.border_subtle,
-                    text_color: p.text_secondary,
-                    pad_h: 10,
-                    pad_v: 5,
-                    radius: 5.0,
-                },
-            );
-        },
-    );
-}
-
-#[allow(clippy::too_many_lines)]
 pub fn draw_transport_bar(
     snap: &UiSnapshot,
     p: &Palette,
     fonts: &UiFonts,
-    assets: &CoverAssets,
     commands: &mut Vec<UiCommand>,
 ) {
-    let Some(track) = snap.active_track() else {
-        return;
-    };
+    let track = snap.active_track();
+    let duration_sec = track.map_or(0.0, |t| t.duration_sec);
+    let subsong_count = track.map_or(0, |t| t.subsong_count.max(1));
 
     container_auto(
         LayoutConfig {
@@ -445,7 +282,7 @@ pub fn draw_transport_bar(
             ..LayoutConfig::default()
         },
         || {
-            // Left: mini cover + track metadata + favorite toggle
+            // Left: track metadata + favorite toggle
             container_auto(
                 LayoutConfig {
                     direction: LayoutDirection::LeftToRight,
@@ -461,75 +298,58 @@ pub fn draw_transport_bar(
                     ..LayoutConfig::default()
                 },
                 || {
-                    let cover = assets.get(track.cover);
-                    container(
-                        "transport_cover",
-                        LayoutConfig {
-                            sizing: LayoutSizing {
-                                width: fixed!(40.0),
-                                height: fixed!(40.0),
+                    if let Some(track) = track {
+                        container_auto(
+                            LayoutConfig {
+                                direction: LayoutDirection::TopToBottom,
+                                sizing: LayoutSizing {
+                                    width: grow!(),
+                                    height: fit!(),
+                                },
+                                child_gap: 2,
+                                ..LayoutConfig::default()
                             },
-                            color: p.card_elevated,
-                            radius: CornerRadius::uniform(4.0),
-                            border: LayoutBorder::solid(p.border_subtle, BorderWidthConfig::all(1)),
-                            ..LayoutConfig::default()
-                        },
-                        || {
-                            if Image::is_ready(cover) {
-                                let _ = Painter::image(PainterImage {
-                                    x: 0.0,
-                                    y: 0.0,
-                                    w: 40.0,
-                                    h: 40.0,
-                                    image: cover,
-                                    ..PainterImage::default()
-                                });
-                            }
-                        },
-                    );
-
-                    container_auto(
-                        LayoutConfig {
-                            direction: LayoutDirection::TopToBottom,
-                            sizing: LayoutSizing {
-                                width: grow!(),
-                                height: fit!(),
+                            || {
+                                text_ui(&track.title, fonts.ui, 13, p.text_primary);
+                                if let Some(msg) = &snap.status_message {
+                                    text_ui(msg, fonts.mono, 10, p.loop_marker);
+                                } else {
+                                    let sub = format!(
+                                        "{} · {} · {}",
+                                        track.artist,
+                                        track.format_ext.trim_start_matches('.'),
+                                        track.sound_chip
+                                    );
+                                    text_ui(&sub, fonts.mono, 10, p.text_secondary);
+                                }
                             },
-                            child_gap: 2,
-                            ..LayoutConfig::default()
-                        },
-                        || {
-                            text_ui(&track.title, fonts.ui, 13, p.text_primary);
-                            let sub = format!(
-                                "{} · {} · {}",
-                                track.artist,
-                                track.format_ext.trim_start_matches('.'),
-                                track.sound_chip
-                            );
-                            text_ui(&sub, fonts.mono, 10, p.text_secondary);
-                        },
-                    );
+                        );
 
-                    let fav_color = if snap.favorite {
-                        p.accent
+                        let fav_color = if snap.favorite {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        };
+                        if clickable_pill(
+                            "transport_fav",
+                            "<3",
+                            PillStyle {
+                                font: fonts.mono,
+                                font_size: 11,
+                                bg: Color::TRANSPARENT,
+                                border: Color::TRANSPARENT,
+                                text_color: fav_color,
+                                pad_h: 6,
+                                pad_v: 4,
+                                radius: 4.0,
+                            },
+                        ) {
+                            commands.push(UiCommand::ToggleFavorite);
+                        }
+                    } else if let Some(msg) = &snap.status_message {
+                        text_ui(msg, fonts.mono, 10, p.loop_marker);
                     } else {
-                        p.text_muted
-                    };
-                    if clickable_pill(
-                        "transport_fav",
-                        "<3",
-                        PillStyle {
-                            font: fonts.mono,
-                            font_size: 11,
-                            bg: Color::TRANSPARENT,
-                            border: Color::TRANSPARENT,
-                            text_color: fav_color,
-                            pad_h: 6,
-                            pad_v: 4,
-                            radius: 4.0,
-                        },
-                    ) {
-                        commands.push(UiCommand::ToggleFavorite);
+                        text_ui("No track loaded", fonts.ui, 12, p.text_muted);
                     }
                 },
             );
@@ -551,7 +371,7 @@ pub fn draw_transport_bar(
                 },
                 || {
                     draw_transport_buttons(snap, p, fonts, commands);
-                    draw_scrubber_row(snap, track.duration_sec, p, fonts, commands);
+                    draw_scrubber_row(snap, duration_sec, p, fonts, commands);
                 },
             );
 
@@ -584,7 +404,11 @@ pub fn draw_transport_bar(
                     if clickable_pill("tr_sub_prev", "<", nav_pill) {
                         commands.push(UiCommand::StepSubsong(-1));
                     }
-                    let sub_lbl = format!("{}/{}", snap.subsong, track.subsong_count.max(1));
+                    let sub_lbl = if subsong_count > 0 {
+                        format!("{}/{}", snap.subsong, subsong_count)
+                    } else {
+                        "0/0".to_owned()
+                    };
                     text_ui(&sub_lbl, fonts.mono, 11, p.text_secondary);
                     if clickable_pill("tr_sub_next", ">", nav_pill) {
                         commands.push(UiCommand::StepSubsong(1));
@@ -775,7 +599,9 @@ fn draw_scrubber_row(
             );
 
             draw_slider_bar("tr_seek_bar", 0.0, ratio, p, |r| {
-                commands.push(UiCommand::SeekRatio(r));
+                if duration_sec > 0.0 {
+                    commands.push(UiCommand::SeekRatio(r));
+                }
             });
 
             text_ui(&format_time(duration_sec), fonts.mono, 10, p.text_muted);

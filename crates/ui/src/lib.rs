@@ -2,8 +2,6 @@
 
 /// Top-level UI state machine and command router.
 pub mod app;
-/// Embedded cover-art image assets.
-pub mod assets;
 mod demo;
 mod file_dialog;
 /// Startup font discovery and loading.
@@ -21,4 +19,3 @@ pub mod services;
 pub mod session;
 mod theme;
 mod views;
-pub use views::transport_plugin::TransportPluginView;

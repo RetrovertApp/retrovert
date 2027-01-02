@@ -2,21 +2,13 @@ use std::path::PathBuf;
 
 use retrovert_present::ScopeTrace;
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeKind {
     #[default]
     Modern,
     RetroAmber,
     RetroFt2,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NowPlayingLayout {
-    Stage,
-    Widescreen,
-    Cockpit,
-    #[default]
-    Sleeve,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,32 +30,17 @@ impl RepeatMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CoverArtKey {
-    SidSilicon,
-    AmigaCopper,
-    WireframeRidge,
-    MagneticTape,
-}
-
 #[derive(Clone, Debug)]
 pub struct TrackMeta {
     pub path: Option<PathBuf>,
     pub title: String,
     pub artist: String,
-    pub group: String,
-    pub collection: String,
-    pub year: u16,
     pub sound_chip: String,
     pub format_ext: String,
-    pub channels: u8,
     pub platform: String,
-    pub bpm: u16,
-    pub speed: u8,
     pub duration_sec: f32,
     pub loop_sec: Option<f32>,
     pub subsong_count: u16,
-    pub cover: CoverArtKey,
 }
 
 #[derive(Debug)]
@@ -85,14 +62,12 @@ pub struct UiSnapshot {
     pub pattern: u8,
     pub row: u32,
     pub subsong: u16,
-    pub lp_filter: bool,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub favorite: bool,
     pub volume: f32,
     pub muted: bool,
     pub theme: ThemeKind,
-    pub layout: NowPlayingLayout,
     pub voices: Vec<VoiceState>,
     pub waveform_bars: Vec<f32>,
     pub status_message: Option<String>,
@@ -117,11 +92,8 @@ pub enum UiCommand {
     CycleRepeat,
     ToggleFavorite,
     StepSubsong(i32),
-    ToggleLpFilter,
     SetVolume(f32),
     ToggleMute,
-    SetTheme(ThemeKind),
-    SetLayout(NowPlayingLayout),
     OpenFile,
     CheckPluginUpdates,
     ToggleSettings,

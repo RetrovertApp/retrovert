@@ -7,11 +7,10 @@ use playlist_engine::{Engine as PlaylistEngine, ItemId, ItemSpec, Mode, Playlist
 use retrovert_ui_service::{AMBER_PALETTE, DARK_PALETTE};
 use retrovert_view_api::{Services, View};
 
-use crate::assets::CoverAssets;
 use crate::demo::DemoSession;
 use crate::file_dialog::PendingFileDialog;
 use crate::font::UiFonts;
-use crate::model::{CoverArtKey, RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot};
+use crate::model::{RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot};
 use crate::player_session::{
     AudioSession, CatalogStatus, SharedAudioFrame, WorkerStatus, collect_plugin_writes,
     reconcile_plugin_modules,
@@ -21,7 +20,6 @@ use crate::session::{SessionBridge, SessionCommand};
 use crate::theme::{Palette, apply_flowi_theme};
 use crate::views::scopes_plugin::ScopesPluginView;
 use crate::views::settings::SettingsView;
-use crate::views::transport_plugin::TransportPluginView;
 use crate::views::{chrome, container_auto, sleeve};
 
 struct MountedView<V> {
@@ -62,7 +60,6 @@ pub struct RetrovertUi {
     file_dialog: PendingFileDialog,
     file_dialog_target: FileDialogTarget,
     fonts: UiFonts,
-    assets: CoverAssets,
     applied_theme: Option<ThemeKind>,
     last_track_rev: u64,
     next_mount_req_id: u64,
@@ -75,7 +72,6 @@ pub struct RetrovertUi {
     plugin_settings_modules: HashSet<String>,
     // Declared before `host_services` so plugin views drop before their borrowed service vtables.
     scopes_view: Option<MountedView<ScopesPluginView>>,
-    transport_view: Option<MountedView<TransportPluginView>>,
     session_bridge: SessionBridge,
     host_services: HostServices,
 }
@@ -83,24 +79,12 @@ pub struct RetrovertUi {
 impl RetrovertUi {
     /// Creates a new UI instance, opening `initial_files` if non-empty.
     #[must_use]
-    pub fn new(
-        fonts: UiFonts,
-        assets: CoverAssets,
-        audio: AudioSession,
-        initial_files: Vec<PathBuf>,
-    ) -> Self {
+    pub fn new(fonts: UiFonts, audio: AudioSession, initial_files: Vec<PathBuf>) -> Self {
         let host_services = HostServices::new();
         let scopes_view = NonZeroU64::new(2).and_then(|owner_id| {
             create_view(&host_services, owner_id, ScopesPluginView::create)
                 .map(|view| MountedView { view, owner_id })
         });
-        let transport_view =
-            create_view(&host_services, NonZeroU64::MIN, TransportPluginView::create).map(|view| {
-                MountedView {
-                    view,
-                    owner_id: NonZeroU64::MIN,
-                }
-            });
         let mut ui = Self {
             demo: DemoSession::new(),
             playlist_engine: PlaylistEngine::new(),
@@ -110,7 +94,6 @@ impl RetrovertUi {
             file_dialog: PendingFileDialog::default(),
             file_dialog_target: FileDialogTarget::OpenTracks,
             fonts,
-            assets,
             applied_theme: None,
             last_track_rev: 0,
             next_mount_req_id: 0,
@@ -122,7 +105,6 @@ impl RetrovertUi {
             settings_view: SettingsView::new(),
             plugin_settings_modules: HashSet::new(),
             scopes_view,
-            transport_view,
             session_bridge: SessionBridge::new(),
             host_services,
         };
@@ -182,14 +164,12 @@ impl RetrovertUi {
                 pattern: 0,
                 row: 0,
                 subsong: 1,
-                lp_filter: demo_ref.lp_filter,
                 shuffle: demo_ref.shuffle,
                 repeat: demo_ref.repeat,
                 favorite: false,
                 volume: demo_ref.volume,
                 muted: demo_ref.muted,
                 theme: demo_ref.theme,
-                layout: demo_ref.layout,
                 voices: Vec::new(),
                 waveform_bars: demo_ref.waveform_bars.clone(),
                 status_message: None,
@@ -245,7 +225,7 @@ impl RetrovertUi {
     }
 
     /// Advances state for one frame and emits the `flowi` layout tree.
-    pub fn tick_and_draw(&mut self, dt_sec: f32) {
+    pub fn tick_and_draw(&mut self) {
         self.poll_file_dialog();
 
         self.sync_plugin_settings();
@@ -253,7 +233,13 @@ impl RetrovertUi {
         if self.real_snapshot.is_some() {
             self.sync_from_audio();
         } else {
-            self.demo.tick(dt_sec);
+            let shared = self.audio.shared();
+            self.demo.set_status_message(
+                shared
+                    .error
+                    .clone()
+                    .or_else(|| shared.audio_device_error.clone()),
+            );
         }
 
         let theme_kind = self.active_snapshot().theme;
@@ -302,12 +288,10 @@ impl RetrovertUi {
                         let store = self.host_services.settings_store();
                         self.settings_view.draw(&store.borrow(), &palette, &self.fonts);
                     } else {
-                        chrome::draw_sub_bar(snap, &palette, &self.fonts, &mut commands);
                         sleeve::draw_sleeve_workspace(
                             snap,
                             &palette,
                             &self.fonts,
-                            &self.assets,
                             &mut commands,
                             || {
                                 if let Some(view) = self.scopes_view.as_mut() {
@@ -316,16 +300,7 @@ impl RetrovertUi {
                             },
                         );
                     }
-                    if let Some(view) = self.transport_view.as_mut() {
-                        view.run(&self.host_services, &mut self.session_bridge);
-                    }
-                    chrome::draw_transport_bar(
-                        snap,
-                        &palette,
-                        &self.fonts,
-                        &self.assets,
-                        &mut commands,
-                    );
+                    chrome::draw_transport_bar(snap, &palette, &self.fonts, &mut commands);
                 },
             );
         }
@@ -394,9 +369,6 @@ impl RetrovertUi {
             if let Some(view) = self.scopes_view.as_mut() {
                 view.notify_settings_updated(&mut self.session_bridge);
             }
-            if let Some(view) = self.transport_view.as_mut() {
-                view.notify_settings_updated(&mut self.session_bridge);
-            }
         }
     }
 
@@ -411,18 +383,9 @@ impl RetrovertUi {
             }
         } else {
             let snap = self.demo.snapshot();
-            #[allow(clippy::cast_possible_truncation)]
-            let position_ms = (snap.elapsed_sec.max(0.0) * 1000.0) as i64;
-            let status = if snap.is_playing {
-                WorkerStatus::Playing
-            } else if snap.elapsed_sec > 0.0 {
-                WorkerStatus::Paused
-            } else {
-                WorkerStatus::Idle
-            };
             let demo_frame = SharedAudioFrame {
-                status,
-                position_ms,
+                status: WorkerStatus::Idle,
+                position_ms: 0,
                 subsong: snap.subsong,
                 order: snap.order,
                 pattern: snap.pattern,
@@ -646,9 +609,6 @@ impl RetrovertUi {
         match cmd {
             UiCommand::ToggleShuffle => snap.shuffle = !snap.shuffle,
             UiCommand::ToggleFavorite => snap.favorite = !snap.favorite,
-            UiCommand::ToggleLpFilter => snap.lp_filter = !snap.lp_filter,
-            UiCommand::SetTheme(theme) => snap.theme = theme,
-            UiCommand::SetLayout(layout) => snap.layout = layout,
             _ => {}
         }
     }
@@ -832,29 +792,16 @@ fn stub_track_meta(path: &Path) -> TrackMeta {
         || ".MOD".to_owned(),
         |e| format!(".{}", e.to_string_lossy().to_ascii_uppercase()),
     );
-    let cover = match ext.as_str() {
-        ".SID" | ".PSID" => CoverArtKey::SidSilicon,
-        ".MOD" | ".AHX" | ".HVL" | ".AON" => CoverArtKey::AmigaCopper,
-        ".VGM" | ".VGZ" | ".SPC" | ".NSF" => CoverArtKey::WireframeRidge,
-        _ => CoverArtKey::MagneticTape,
-    };
     TrackMeta {
         path: Some(path.to_path_buf()),
         title,
         artist: "Loading...".to_owned(),
-        group: String::new(),
-        collection: "LOCAL FILE".to_owned(),
-        year: 0,
         sound_chip: "—".to_owned(),
         format_ext: ext,
-        channels: 4,
         platform: "Retro".to_owned(),
-        bpm: 125,
-        speed: 6,
         duration_sec: 180.0,
         loop_sec: None,
         subsong_count: 1,
-        cover,
     }
 }
 

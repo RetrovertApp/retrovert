@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use retrovert_host::service::{
-    MetadataValue, Setting as HostSetting, SettingSchema, TrackMetadata, Value as HostValue,
+    Setting as HostSetting, SettingSchema, TrackMetadata, Value as HostValue,
 };
 use retrovert_host::visualization::{VizLayout, VizSnapshot};
 use retrovert_library::Entry;
@@ -19,7 +19,7 @@ use retrovert_runtime::{
 };
 use settings_store::{ModuleSpec, ScopeLevel, Setting, SettingValue, SettingsStore};
 
-use crate::model::{CoverArtKey, TrackMeta};
+use crate::model::TrackMeta;
 
 pub use retrovert_runtime::default_catalog_root;
 
@@ -308,28 +308,27 @@ impl RuntimeObserver for UiObserver {
     }
 
     fn on_mounted(&mut self, track: MountedTrack) {
-        let (viz, ch_names, ch_count) = if let Some(layout) = track.layout {
+        let (viz, ch_names) = if let Some(layout) = track.layout {
             let ch_names: Vec<String> = layout
                 .scope_channels
                 .iter()
                 .map(|c| padded_str(&c.name).to_owned())
                 .collect();
-            let ch_count = ch_names.len();
             let viz = ActiveViz {
                 layout,
-                vu: VuMeter::new(ch_count.max(1), VU_FALL_PER_FRAME),
+                vu: VuMeter::new(ch_names.len().max(1), VU_FALL_PER_FRAME),
             };
-            (Some(viz), ch_names, ch_count)
+            (Some(viz), ch_names)
         } else {
-            (None, Vec::new(), 0)
+            (None, Vec::new())
         };
+        let ch_count = ch_names.len();
         self.viz = viz;
 
         let meta = build_track_meta(
             &track.path,
             &track.media_extension,
             &track.plugin_name,
-            ch_count,
             track.metadata.as_ref(),
         );
         #[allow(clippy::cast_possible_truncation)]
@@ -493,7 +492,6 @@ fn build_track_meta(
     path: &Path,
     media_ext: &str,
     plugin_name: &str,
-    scope_channels: usize,
     metadata: Option<&TrackMetadata>,
 ) -> TrackMeta {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -517,17 +515,7 @@ fn build_track_meta(
     };
 
     let format_ext = format!(".{}", entry.format);
-    let (sound_chip, platform, cover) = classify_format(&entry.format, plugin_name);
-    let collection = metadata
-        .and_then(|m| text_tag(m, "album"))
-        .map(str::to_ascii_uppercase)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{} DECODER", plugin_name.to_ascii_uppercase()));
-
-    #[allow(clippy::cast_possible_truncation)]
-    let year = entry.year.min(u32::from(u16::MAX)) as u16;
-    #[allow(clippy::cast_possible_truncation)]
-    let channels = scope_channels.clamp(1, 32) as u8;
+    let (sound_chip, platform) = classify_format(&entry.format, plugin_name);
 
     TrackMeta {
         path: Some(path.to_path_buf()),
@@ -541,56 +529,26 @@ fn build_track_meta(
         } else {
             entry.composer
         },
-        group: if entry.group.is_empty() {
-            plugin_name.to_owned()
-        } else {
-            entry.group
-        },
-        collection,
-        year,
         sound_chip,
         format_ext,
-        channels,
         platform,
-        bpm: 125,
-        speed: 6,
         duration_sec,
         loop_sec: None,
         subsong_count,
-        cover,
     }
 }
 
-fn classify_format(fmt: &str, plugin: &str) -> (String, String, CoverArtKey) {
+fn classify_format(fmt: &str, plugin: &str) -> (String, String) {
     match fmt.to_ascii_uppercase().as_str() {
-        "SID" | "PSID" | "RSID" => (
-            "MOS 6581 / 8580".to_owned(),
-            "Commodore 64".to_owned(),
-            CoverArtKey::SidSilicon,
-        ),
-        "MOD" | "AHX" | "HVL" | "MDAT" | "TFMX" | "AON" => (
-            "Paula 8364".to_owned(),
-            "Commodore Amiga".to_owned(),
-            CoverArtKey::AmigaCopper,
-        ),
-        "VGM" | "VGZ" | "SPC" | "NSF" | "GBS" => (
-            plugin.to_owned(),
-            "Console / Arcade".to_owned(),
-            CoverArtKey::WireframeRidge,
-        ),
-        _ => (
-            plugin.to_owned(),
-            "Tracker / Audio".to_owned(),
-            CoverArtKey::MagneticTape,
-        ),
+        "SID" | "PSID" | "RSID" => ("MOS 6581 / 8580".to_owned(), "Commodore 64".to_owned()),
+        "MOD" | "AHX" | "HVL" | "MDAT" | "TFMX" | "AON" => {
+            ("Paula 8364".to_owned(), "Commodore Amiga".to_owned())
+        }
+        "VGM" | "VGZ" | "SPC" | "NSF" | "GBS" => {
+            (plugin.to_owned(), "Console / Arcade".to_owned())
+        }
+        _ => (plugin.to_owned(), "Tracker / Audio".to_owned()),
     }
-}
-
-fn text_tag<'a>(metadata: &'a TrackMetadata, key: &str) -> Option<&'a str> {
-    metadata.tags.iter().find_map(|tag| match &tag.value {
-        MetadataValue::Text(text) if tag.key.eq_ignore_ascii_case(key) => Some(text.text.as_str()),
-        MetadataValue::Text(_) | MetadataValue::Number(_) => None,
-    })
 }
 
 fn padded_str(bytes: &[u8]) -> &str {

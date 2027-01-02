@@ -2,7 +2,6 @@ pub mod chrome;
 pub mod scopes_plugin;
 pub mod settings;
 pub mod sleeve;
-pub mod transport_plugin;
 
 use flowi::{
     Color, CornerRadius, FontId, Item, ItemFlags, Layout, LayoutBorder, LayoutChildAlignment,
@@ -132,33 +131,6 @@ pub fn spacer_grow() {
                 width: grow!(),
                 height: fixed!(1.0),
             },
-            ..LayoutConfig::default()
-        },
-        || {},
-    );
-}
-
-pub fn vspacer_grow() {
-    container_auto(
-        LayoutConfig {
-            sizing: LayoutSizing {
-                width: fixed!(1.0),
-                height: grow!(),
-            },
-            ..LayoutConfig::default()
-        },
-        || {},
-    );
-}
-
-pub fn hdivider(color: Color) {
-    container_auto(
-        LayoutConfig {
-            sizing: LayoutSizing {
-                width: grow!(),
-                height: fixed!(1.0),
-            },
-            color,
             ..LayoutConfig::default()
         },
         || {},

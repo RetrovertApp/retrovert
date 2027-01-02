@@ -1,273 +1,39 @@
 use flowi::{
-    BorderWidthConfig, Color, CornerRadius, Image, Item, ItemFlags, LayoutAlignmentX,
-    LayoutAlignmentY, LayoutBorder, LayoutChildAlignment, LayoutConfig, LayoutDirection,
-    LayoutPadding, LayoutSizing, Painter, PainterImage, Scroll, ScrollAreaConfig, UiInput,
-    element_state, fit, fixed, grow,
+    BorderWidthConfig, Color, CornerRadius, Item, ItemFlags, LayoutAlignmentX, LayoutAlignmentY,
+    LayoutBorder, LayoutChildAlignment, LayoutConfig, LayoutDirection, LayoutPadding, LayoutSizing,
+    Painter, Scroll, ScrollAreaConfig, UiInput, element_state, fit, fixed, grow,
 };
 
-use crate::assets::CoverAssets;
 use crate::font::UiFonts;
 use crate::model::{TrackMeta, UiCommand, UiSnapshot, format_time};
 use crate::theme::Palette;
-use crate::views::{
-    PillStyle, clickable_pill, container, container_auto, hdivider, spacer_grow, text_tracked,
-    text_ui, vspacer_grow,
-};
+use crate::views::{container, container_auto, spacer_grow, text_tracked, text_ui};
 
 pub fn draw_sleeve_workspace(
     snap: &UiSnapshot,
     p: &Palette,
     fonts: &UiFonts,
-    assets: &CoverAssets,
     commands: &mut Vec<UiCommand>,
     draw_scopes: impl FnOnce(),
 ) {
-    let Some(track) = snap.active_track() else {
-        return;
-    };
+    let track = snap.active_track();
 
     container_auto(
         LayoutConfig {
-            direction: LayoutDirection::LeftToRight,
+            direction: LayoutDirection::TopToBottom,
             sizing: LayoutSizing {
                 width: grow!(),
                 height: grow!(),
             },
             padding: LayoutPadding::from(16),
-            child_gap: 16,
+            child_gap: 12,
             color: p.canvas,
             ..LayoutConfig::default()
         },
         || {
-            draw_sleeve_card(snap, track, p, fonts, assets, commands);
-
-            // Right column: Voice Scopes + Waveform Overview + Session Playlist
-            container_auto(
-                LayoutConfig {
-                    direction: LayoutDirection::TopToBottom,
-                    sizing: LayoutSizing {
-                        width: grow!(),
-                        height: grow!(),
-                    },
-                    child_gap: 12,
-                    ..LayoutConfig::default()
-                },
-                || {
-                    draw_scopes();
-                    draw_waveform_overview(snap, track, p, fonts, commands);
-                    draw_session_playlist(snap, p, fonts, commands);
-                },
-            );
-        },
-    );
-}
-
-#[allow(clippy::too_many_lines)]
-fn draw_sleeve_card(
-    snap: &UiSnapshot,
-    track: &TrackMeta,
-    p: &Palette,
-    fonts: &UiFonts,
-    assets: &CoverAssets,
-    commands: &mut Vec<UiCommand>,
-) {
-    container_auto(
-        LayoutConfig {
-            direction: LayoutDirection::TopToBottom,
-            sizing: LayoutSizing {
-                width: fixed!(340.0),
-                height: grow!(),
-            },
-            padding: LayoutPadding::from(16),
-            child_gap: 12,
-            color: p.card,
-            radius: CornerRadius::uniform(8.0),
-            border: LayoutBorder::solid(p.border_subtle, BorderWidthConfig::all(1)),
-            ..LayoutConfig::default()
-        },
-        || {
-            // Large square cover artwork
-            let cover = assets.get(track.cover);
-            container(
-                "sleeve_cover_art",
-                LayoutConfig {
-                    sizing: LayoutSizing {
-                        width: fixed!(308.0),
-                        height: fixed!(268.0),
-                    },
-                    color: p.card_elevated,
-                    radius: CornerRadius::uniform(6.0),
-                    border: LayoutBorder::solid(p.border_subtle, BorderWidthConfig::all(1)),
-                    ..LayoutConfig::default()
-                },
-                || {
-                    if Image::is_ready(cover) {
-                        let _ = Painter::image(PainterImage {
-                            x: 0.0,
-                            y: 0.0,
-                            w: 308.0,
-                            h: 268.0,
-                            image: cover,
-                            ..PainterImage::default()
-                        });
-                    }
-                },
-            );
-
-            // Eyebrow + Title + Artist
-            container_auto(
-                LayoutConfig {
-                    direction: LayoutDirection::TopToBottom,
-                    sizing: LayoutSizing {
-                        width: grow!(),
-                        height: fit!(),
-                    },
-                    child_gap: 4,
-                    ..LayoutConfig::default()
-                },
-                || {
-                    let eyebrow = if track.year > 0 {
-                        format!("{} · {}", track.collection, track.year)
-                    } else {
-                        track.collection.clone()
-                    };
-                    text_tracked(&eyebrow, fonts.mono, 10, p.accent, 1);
-                    text_ui(&track.title, fonts.ui, 24, p.text_primary);
-                    let artist_line = format!("{} · {}", track.artist, track.group);
-                    text_ui(&artist_line, fonts.ui, 13, p.text_secondary);
-                },
-            );
-
-            hdivider(p.border_subtle);
-
-            // 2x2 Technical Metadata Grid
-            let format_val = format!("{} · {}ch", track.format_ext, track.channels);
-            let tempo_val = format!("{} BPM · Spd {:02}", track.bpm, track.speed);
-
-            draw_meta_row(
-                ("SOUND CHIP", &track.sound_chip, p.accent),
-                ("FORMAT", &format_val, p.text_primary),
-                p,
-                fonts,
-            );
-            draw_meta_row(
-                ("PLATFORM", &track.platform, p.text_primary),
-                ("TEMPO", &tempo_val, p.text_primary),
-                p,
-                fonts,
-            );
-
-            vspacer_grow();
-
-            // Footer: Subsong selector + LP Filter toggle
-            container_auto(
-                LayoutConfig {
-                    direction: LayoutDirection::LeftToRight,
-                    sizing: LayoutSizing {
-                        width: grow!(),
-                        height: fit!(),
-                    },
-                    child_gap: 8,
-                    child_alignment: LayoutChildAlignment {
-                        x: LayoutAlignmentX::Left,
-                        y: LayoutAlignmentY::Center,
-                    },
-                    ..LayoutConfig::default()
-                },
-                || {
-                    let sub_btn = PillStyle {
-                        font: fonts.mono,
-                        font_size: 11,
-                        bg: p.card_elevated,
-                        border: p.border_subtle,
-                        text_color: p.text_secondary,
-                        pad_h: 8,
-                        pad_v: 5,
-                        radius: 5.0,
-                    };
-                    if clickable_pill("sleeve_sub_prev", "<", sub_btn) {
-                        commands.push(UiCommand::StepSubsong(-1));
-                    }
-
-                    let sub_text =
-                        format!("Subsong {} / {}", snap.subsong, track.subsong_count.max(1));
-                    text_ui(&sub_text, fonts.mono, 11, p.text_secondary);
-
-                    if clickable_pill("sleeve_sub_next", ">", sub_btn) {
-                        commands.push(UiCommand::StepSubsong(1));
-                    }
-
-                    spacer_grow();
-
-                    let (lp_label, lp_fill, lp_border, lp_fg) = if snap.lp_filter {
-                        ("LP FILT ON", p.accent_soft, p.accent, p.accent)
-                    } else {
-                        (
-                            "LP FILT OFF",
-                            p.card_elevated,
-                            p.border_subtle,
-                            p.text_secondary,
-                        )
-                    };
-                    if clickable_pill(
-                        "sleeve_lp_filter",
-                        lp_label,
-                        PillStyle {
-                            font: fonts.mono,
-                            font_size: 10,
-                            bg: lp_fill,
-                            border: lp_border,
-                            text_color: lp_fg,
-                            pad_h: 10,
-                            pad_v: 6,
-                            radius: 5.0,
-                        },
-                    ) {
-                        commands.push(UiCommand::ToggleLpFilter);
-                    }
-                },
-            );
-        },
-    );
-}
-
-fn draw_meta_row(
-    left: (&str, &str, Color),
-    right: (&str, &str, Color),
-    p: &Palette,
-    fonts: &UiFonts,
-) {
-    container_auto(
-        LayoutConfig {
-            direction: LayoutDirection::LeftToRight,
-            sizing: LayoutSizing {
-                width: grow!(),
-                height: fit!(),
-            },
-            child_gap: 12,
-            ..LayoutConfig::default()
-        },
-        || {
-            draw_meta_cell(left.0, left.1, left.2, p, fonts);
-            draw_meta_cell(right.0, right.1, right.2, p, fonts);
-        },
-    );
-}
-
-fn draw_meta_cell(label: &str, value: &str, value_color: Color, p: &Palette, fonts: &UiFonts) {
-    container_auto(
-        LayoutConfig {
-            direction: LayoutDirection::TopToBottom,
-            sizing: LayoutSizing {
-                width: grow!(),
-                height: fit!(),
-            },
-            child_gap: 3,
-            ..LayoutConfig::default()
-        },
-        || {
-            text_tracked(label, fonts.mono, 9, p.text_muted, 1);
-            text_ui(value, fonts.mono, 12, value_color);
+            draw_scopes();
+            draw_waveform_overview(snap, track, p, fonts, commands);
+            draw_session_playlist(snap, p, fonts, commands);
         },
     );
 }
@@ -275,14 +41,21 @@ fn draw_meta_cell(label: &str, value: &str, value_color: Color, p: &Palette, fon
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 fn draw_waveform_overview(
     snap: &UiSnapshot,
-    track: &TrackMeta,
+    track: Option<&TrackMeta>,
     p: &Palette,
     fonts: &UiFonts,
     commands: &mut Vec<UiCommand>,
 ) {
-    let duration = track.duration_sec.max(1.0);
-    let progress = (snap.elapsed_sec / duration).clamp(0.0, 1.0);
-    let loop_ratio = track.loop_sec.map(|ls| (ls / duration).clamp(0.0, 1.0));
+    let duration = track.map_or(0.0, |t| t.duration_sec);
+    let progress = if duration > 0.0 {
+        (snap.elapsed_sec / duration).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let loop_ratio = track
+        .and_then(|t| t.loop_sec)
+        .filter(|_| duration > 0.0)
+        .map(|ls| (ls / duration).clamp(0.0, 1.0));
 
     container_auto(
         LayoutConfig {
@@ -324,28 +97,34 @@ fn draw_waveform_overview(
                         52.0
                     };
 
-                    if (sig.clicked || st.active) && st.found && st.size.x > 1.0 {
+                    if (sig.clicked || st.active) && st.found && st.size.x > 1.0 && track.is_some()
+                    {
                         let mouse = UiInput::mouse_position("waveform_strip");
                         let ratio = (mouse.x / st.size.x).clamp(0.0, 1.0);
                         commands.push(UiCommand::SeekRatio(ratio));
                     }
 
-                    let count = snap.waveform_bars.len().max(1);
-                    let step = w / count as f32;
-                    let bar_w = (step * 0.45).clamp(1.5, 3.0);
                     let mid_y = h * 0.5;
-                    let max_half = (h * 0.40).max(2.0);
                     let play_x = progress * w;
 
-                    for (i, &amp) in snap.waveform_bars.iter().enumerate() {
-                        let x = i as f32 * step + (step - bar_w) * 0.5;
-                        let half = (amp * max_half).max(2.0);
-                        let color = if x <= play_x {
-                            p.waveform_lit
-                        } else {
-                            p.waveform_dim
-                        };
-                        Painter::rect(x, mid_y - half, bar_w, half * 2.0, color);
+                    if snap.waveform_bars.is_empty() {
+                        Painter::rect(0.0, mid_y - 0.5, w, 1.0, p.border_subtle);
+                    } else {
+                        let count = snap.waveform_bars.len();
+                        let step = w / count as f32;
+                        let bar_w = (step * 0.45).clamp(1.5, 3.0);
+                        let max_half = (h * 0.40).max(2.0);
+
+                        for (i, &amp) in snap.waveform_bars.iter().enumerate() {
+                            let x = i as f32 * step + (step - bar_w) * 0.5;
+                            let half = (amp * max_half).max(2.0);
+                            let color = if x <= play_x {
+                                p.waveform_lit
+                            } else {
+                                p.waveform_dim
+                            };
+                            Painter::rect(x, mid_y - half, bar_w, half * 2.0, color);
+                        }
                     }
 
                     if let Some(lr) = loop_ratio {
@@ -353,13 +132,15 @@ fn draw_waveform_overview(
                         Painter::vline(lx, 2.0, h - 4.0, p.loop_marker);
                     }
 
-                    Painter::rect(
-                        play_x.clamp(1.0, (w - 2.0).max(1.0)),
-                        2.0,
-                        2.0,
-                        h - 4.0,
-                        p.accent,
-                    );
+                    if track.is_some() {
+                        Painter::rect(
+                            play_x.clamp(1.0, (w - 2.0).max(1.0)),
+                            2.0,
+                            2.0,
+                            h - 4.0,
+                            p.accent,
+                        );
+                    }
                 },
             );
 
@@ -380,17 +161,12 @@ fn draw_waveform_overview(
                 || {
                     text_ui(&format_time(snap.elapsed_sec), fonts.mono, 10, p.accent);
                     spacer_grow();
-                    if let Some(ls) = track.loop_sec {
+                    if let Some(ls) = track.and_then(|t| t.loop_sec) {
                         let loop_txt = format!("Loop @ {}", format_time(ls));
                         text_ui(&loop_txt, fonts.mono, 10, p.text_muted);
                     }
                     spacer_grow();
-                    text_ui(
-                        &format_time(track.duration_sec),
-                        fonts.mono,
-                        10,
-                        p.text_muted,
-                    );
+                    text_ui(&format_time(duration), fonts.mono, 10, p.text_muted);
                 },
             );
         },

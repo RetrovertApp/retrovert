@@ -3,11 +3,9 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use flowi::{AppSettings, Application, Renderer};
 use retrovert_ui::app::RetrovertUi;
-use retrovert_ui::assets::CoverAssets;
 use retrovert_ui::font::load_startup_fonts;
 use retrovert_ui::player_session::{default_catalog_root, AudioSession, PluginSource};
 use retrovert_ui::screenshot::{write_png, FrameImage};
@@ -142,9 +140,7 @@ fn run_headless(
 ) -> Result<(), String> {
     app.set_test_dt(HEADLESS_DT);
     for _ in 0..frames {
-        let keep_going = app.tick(&mut ui, |ui| {
-            ui.tick_and_draw(HEADLESS_DT);
-        });
+        let keep_going = app.tick(&mut ui, RetrovertUi::tick_and_draw);
         if !keep_going {
             break;
         }
@@ -184,7 +180,6 @@ fn main() {
         .with_renderer(cli.renderer);
     let app = Application::with_settings(settings);
     let fonts = load_startup_fonts(cli.font_path.as_deref());
-    let assets = CoverAssets::load();
     let use_local = cli.offline
         || cli.headless
         || !cli.plugin_dirs.is_empty()
@@ -197,7 +192,7 @@ fn main() {
         PluginSource::Local(cli.plugin_dirs)
     };
     let audio = AudioSession::start(plugin_source, !cli.headless);
-    let mut ui = RetrovertUi::new(fonts, assets, audio, cli.files);
+    let mut ui = RetrovertUi::new(fonts, audio, cli.files);
     if cli.settings {
         ui.open_settings(cli.settings_module.as_deref());
     }
@@ -208,12 +203,6 @@ fn main() {
             std::process::exit(1);
         }
     } else {
-        let mut last = Instant::now();
-        app.run(ui, move |ui: &mut RetrovertUi| {
-            let now = Instant::now();
-            let dt = now.duration_since(last).as_secs_f32().clamp(0.0, 0.1);
-            last = now;
-            ui.tick_and_draw(dt);
-        });
+        app.run(ui, RetrovertUi::tick_and_draw);
     }
 }

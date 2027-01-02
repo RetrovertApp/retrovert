@@ -9,7 +9,6 @@ use crate::model::ThemeKind;
 pub struct Palette {
     pub canvas: Color,
     pub topbar: Color,
-    pub subbar: Color,
     pub card: Color,
     pub card_elevated: Color,
     pub row_hover: Color,
@@ -42,7 +41,6 @@ impl Palette {
         Self {
             canvas: Color::rgb(6, 9, 15),
             topbar: Color::rgb(8, 12, 19),
-            subbar: Color::rgb(7, 10, 16),
             card: Color::rgb(10, 14, 22),
             card_elevated: Color::rgb(14, 20, 31),
             row_hover: Color::rgb(17, 24, 38),
@@ -66,7 +64,6 @@ impl Palette {
         Self {
             canvas: Color::rgb(12, 10, 7),
             topbar: Color::rgb(18, 14, 9),
-            subbar: Color::rgb(15, 12, 8),
             card: Color::rgb(20, 16, 11),
             card_elevated: Color::rgb(28, 22, 15),
             row_hover: Color::rgb(38, 30, 20),
@@ -90,7 +87,6 @@ impl Palette {
         Self {
             canvas: Color::rgb(14, 19, 27),
             topbar: Color::rgb(22, 30, 43),
-            subbar: Color::rgb(18, 25, 36),
             card: Color::rgb(22, 30, 43),
             card_elevated: Color::rgb(30, 41, 59),
             row_hover: Color::rgb(37, 51, 72),
