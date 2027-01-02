@@ -26,7 +26,7 @@ repository = "https://github.com/RetrovertApp/retrovert"
 msg = { path = "../../msg/crates/msg" }
 msgc = { path = "../../msg/crates/msgc" }
 playlist-engine = { path = "crates/playlist" }
-retrovert-host = { git = "https://github.com/RetrovertApp/retrovert_api.git", rev = "66fa872b5d55f26e0e9f7cf7a8a6b2011f55237c" }
+retrovert-host = { git = "https://github.com/RetrovertApp/retrovert_api.git", rev = "7ccdfa800b25a198047f8d8b906070853fcf05de" }
 retrovert-library = { path = "crates/library" }
 retrovert-messages = { path = "crates/messages" }
 retrovert-player = { path = "crates/player" }

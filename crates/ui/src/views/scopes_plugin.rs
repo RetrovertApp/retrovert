@@ -37,6 +37,11 @@ const FALLBACK_SCOPE_W: f32 = 260.0;
 const FALLBACK_SCOPE_H: f32 = 160.0;
 const PEAK_BAR_W: f32 = 42.0;
 const PEAK_BAR_H: f32 = 6.0;
+const STRIP_NARROW_GRATICULE_W: f32 = 52.0;
+const STRIP_ULTRA_COMPACT_W: f32 = 60.0;
+const STRIP_TIGHT_CARD_W: f32 = 68.0;
+const STRIP_PEAK_MIN_W: f32 = 80.0;
+const STRIP_COMPACT_W: f32 = 110.0;
 const DEFAULT_GRID_DIVISIONS: u8 = 4;
 const GRID_DIVISIONS_RANGE: (i32, i32) = (0, 8);
 const DEFAULT_TRACE_WIDTH: f32 = 1.8;
@@ -60,6 +65,47 @@ impl Default for ScopesConfig {
             trace_width: DEFAULT_TRACE_WIDTH,
             row_height: DEFAULT_SCOPES_ROW_HEIGHT,
             show_peaks: DEFAULT_SHOW_PEAKS,
+        }
+    }
+}
+
+/// Responsive chrome sizing for one [`ScopesLayoutMode::ChannelStrip`] scope card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StripCardStyle {
+    card_pad: f32,
+    card_gap: f32,
+    corner_radius: f32,
+    header_gap: f32,
+    font_size: f32,
+    ultra_compact: bool,
+    show_name: bool,
+    peak_bar_width: Option<f32>,
+}
+
+impl StripCardStyle {
+    fn for_width(channel_width: f32, show_peaks: bool) -> Self {
+        let ultra_compact = channel_width < STRIP_ULTRA_COMPACT_W;
+        let tight = channel_width < STRIP_TIGHT_CARD_W;
+        let compact = channel_width < STRIP_COMPACT_W;
+        Self {
+            card_pad: if tight {
+                2.0
+            } else if compact {
+                4.0
+            } else {
+                6.0
+            },
+            card_gap: if tight { 2.0 } else { 4.0 },
+            corner_radius: if tight { 4.0 } else { 6.0 },
+            header_gap: if compact { 3.0 } else { 6.0 },
+            font_size: if compact { 9.5 } else { 10.0 },
+            ultra_compact,
+            show_name: !compact,
+            peak_bar_width: if show_peaks && channel_width >= STRIP_PEAK_MIN_W {
+                Some(if compact { 18.0 } else { 28.0 })
+            } else {
+                None
+            },
         }
     }
 }
@@ -299,37 +345,46 @@ impl ScopesPluginView {
                     },
                 );
                 ctx.core.flex_spacer();
-                ctx.canvas.canvas(
-                    peak_id.as_str(),
-                    UiCanvasConfig {
-                        width: PEAK_BAR_W,
-                        height: PEAK_BAR_H,
-                        bg_rgba: 0,
+                Self::draw_peak_bar(ctx, peak_id.as_str(), PEAK_BAR_W, clamped_peak);
+            },
+        );
+    }
+
+    fn draw_peak_bar(
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        peak_id: &str,
+        width: f32,
+        clamped_peak: f32,
+    ) {
+        ctx.canvas.canvas(
+            peak_id,
+            UiCanvasConfig {
+                width,
+                height: PEAK_BAR_H,
+                bg_rgba: 0,
+            },
+            |_| {
+                ctx.canvas.fill_rect(
+                    UiRect {
+                        x: 0.0,
+                        y: 1.0,
+                        w: width,
+                        h: 4.0,
                     },
-                    |_| {
-                        ctx.canvas.fill_rect(
-                            UiRect {
-                                x: 0.0,
-                                y: 1.0,
-                                w: PEAK_BAR_W,
-                                h: 4.0,
-                            },
-                            ctx.palette.border,
-                        );
-                        if clamped_peak > 0.01 {
-                            let lit = (PEAK_BAR_W * clamped_peak).max(2.0);
-                            ctx.canvas.fill_rect(
-                                UiRect {
-                                    x: 0.0,
-                                    y: 1.0,
-                                    w: lit,
-                                    h: 4.0,
-                                },
-                                peak_meter_color(&ctx.palette, clamped_peak),
-                            );
-                        }
-                    },
+                    ctx.palette.border,
                 );
+                if clamped_peak > 0.01 {
+                    let lit = (width * clamped_peak).max(2.0);
+                    ctx.canvas.fill_rect(
+                        UiRect {
+                            x: 0.0,
+                            y: 1.0,
+                            w: lit,
+                            h: 4.0,
+                        },
+                        peak_meter_color(&ctx.palette, clamped_peak),
+                    );
+                }
             },
         );
     }
@@ -446,17 +501,20 @@ impl ScopesPluginView {
         );
     }
 
-    fn draw_scope_trace(
-        &mut self,
+    fn draw_graticule(
+        &self,
         ctx: &retrovert_ui_service::UiContext<'_>,
-        channel: &ScopeChannelView<'_>,
         w: f32,
         h: f32,
-        color: u32,
     ) {
         let grid = ctx.palette.scope_grid;
-        for i in 1_u8..self.config.grid_divisions {
-            let ratio = f32::from(i) / f32::from(self.config.grid_divisions);
+        let divisions = if w < STRIP_NARROW_GRATICULE_W {
+            self.config.grid_divisions.min(2)
+        } else {
+            self.config.grid_divisions
+        };
+        for i in 1_u8..divisions {
+            let ratio = f32::from(i) / f32::from(divisions);
             ctx.canvas.vline(UiAxisLine {
                 x: w * ratio,
                 y: 0.0,
@@ -470,6 +528,17 @@ impl ScopesPluginView {
                 color_rgba: grid,
             });
         }
+    }
+
+    fn draw_scope_trace(
+        &mut self,
+        ctx: &retrovert_ui_service::UiContext<'_>,
+        channel: &ScopeChannelView<'_>,
+        w: f32,
+        h: f32,
+        color: u32,
+    ) {
+        self.draw_graticule(ctx, w, h);
 
         let mid_y = h * 0.5;
         let amp = (h * 0.42).max(1.0);
@@ -581,71 +650,47 @@ impl ScopesPluginView {
         name: Option<&str>,
         color: u32,
         clamped_peak: f32,
-        show_peaks: bool,
+        style: StripCardStyle,
     ) {
         ctx.core.row(
             UiContainerConfig {
-                gap: 6.0,
+                gap: style.header_gap,
                 padding: 0.0,
             },
             || {
-                let title = format!("CH {:02}", idx + 1);
+                let title = if style.ultra_compact {
+                    format!("{:02}", idx + 1)
+                } else {
+                    format!("CH {:02}", idx + 1)
+                };
                 ctx.core.text_styled_with(
                     &title,
                     UiTextConfig {
                         color_rgba: color,
-                        font_size: 10.0,
-                        letter_spacing: 0.5,
+                        font_size: style.font_size,
+                        letter_spacing: if style.ultra_compact { 0.0 } else { 0.5 },
                         font_role: UiFontRole::Mono as u32,
                         elide: false,
                     },
                 );
-                if let Some(label) = name.filter(|s| !s.is_empty()) {
-                    ctx.core.text_styled_with(
-                        label,
-                        UiTextConfig {
-                            color_rgba: ctx.palette.text_secondary,
-                            font_size: 10.0,
-                            letter_spacing: 0.0,
-                            font_role: UiFontRole::Ui as u32,
-                            elide: true,
-                        },
-                    );
+                if style.show_name {
+                    if let Some(label) = name.filter(|s| !s.is_empty()) {
+                        ctx.core.text_styled_with(
+                            label,
+                            UiTextConfig {
+                                color_rgba: ctx.palette.text_secondary,
+                                font_size: 10.0,
+                                letter_spacing: 0.0,
+                                font_role: UiFontRole::Ui as u32,
+                                elide: true,
+                            },
+                        );
+                    }
                 }
-                ctx.core.flex_spacer();
-                if show_peaks {
+                if let Some(peak_w) = style.peak_bar_width {
+                    ctx.core.flex_spacer();
                     let peak_id = format!("tracker_peak_{idx}");
-                    ctx.canvas.canvas(
-                        peak_id.as_str(),
-                        UiCanvasConfig {
-                            width: 28.0,
-                            height: PEAK_BAR_H,
-                            bg_rgba: 0,
-                        },
-                        |_| {
-                            ctx.canvas.fill_rect(
-                                UiRect {
-                                    x: 0.0,
-                                    y: 1.0,
-                                    w: 28.0,
-                                    h: 4.0,
-                                },
-                                ctx.palette.border,
-                            );
-                            if clamped_peak > 0.01 {
-                                let lit = (28.0 * clamped_peak).max(2.0);
-                                ctx.canvas.fill_rect(
-                                    UiRect {
-                                        x: 0.0,
-                                        y: 1.0,
-                                        w: lit,
-                                        h: 4.0,
-                                    },
-                                    peak_meter_color(&ctx.palette, clamped_peak),
-                                );
-                            }
-                        },
-                    );
+                    Self::draw_peak_bar(ctx, peak_id.as_str(), peak_w, clamped_peak);
                 }
             },
         );
@@ -667,7 +712,8 @@ impl ScopesPluginView {
         } else {
             0.0
         };
-        let fallback_h = (strip_height - 30.0).max(24.0);
+        let style = StripCardStyle::for_width(channel_width, self.config.show_peaks);
+        let fallback_h = (strip_height - 24.0).max(24.0);
 
         ctx.core.panel(
             UiPanelConfig {
@@ -675,11 +721,11 @@ impl ScopesPluginView {
                 width_mode: UiSizeMode::Fixed as u32,
                 width: channel_width,
                 height_mode: UiSizeMode::Grow as u32,
-                padding: 6.0,
-                gap: 4.0,
+                padding: style.card_pad,
+                gap: style.card_gap,
                 bg_rgba: ctx.palette.surface_elevated,
                 border_rgba: ctx.palette.border,
-                corner_radius: 6.0,
+                corner_radius: style.corner_radius,
                 ..UiPanelConfig::default()
             },
             || {
@@ -689,7 +735,7 @@ impl ScopesPluginView {
                     channel.as_ref().map(ScopeChannelView::name),
                     color,
                     clamped_peak,
-                    self.config.show_peaks,
+                    style,
                 );
 
                 ctx.canvas.canvas(
@@ -703,7 +749,7 @@ impl ScopesPluginView {
                         let w = if input.width > 1.0 {
                             input.width
                         } else {
-                            (channel_width - 12.0).max(24.0)
+                            (channel_width - style.card_pad * 2.0).max(16.0)
                         };
                         let h = if input.height > 1.0 {
                             input.height
@@ -728,22 +774,7 @@ impl ScopesPluginView {
         h: f32,
         color: u32,
     ) {
-        let grid = ctx.palette.scope_grid;
-        for i in 1_u8..self.config.grid_divisions {
-            let ratio = f32::from(i) / f32::from(self.config.grid_divisions);
-            ctx.canvas.vline(UiAxisLine {
-                x: w * ratio,
-                y: 0.0,
-                length: h,
-                color_rgba: grid,
-            });
-            ctx.canvas.hline(UiAxisLine {
-                x: 0.0,
-                y: h * ratio,
-                length: w,
-                color_rgba: grid,
-            });
-        }
+        self.draw_graticule(ctx, w, h);
         ctx.canvas.hline(UiAxisLine {
             x: 0.0,
             y: h * 0.5,
@@ -1108,8 +1139,10 @@ mod tests {
         assert!(view.is_some());
     }
 
-    #[test]
-    fn scopes_plugin_view_requests_viz_and_renders_empty_and_populated_frames() {
+    fn with_recording_view(
+        owner_id: u64,
+        f: impl FnOnce(&mut ScopesPluginView, &mut SessionBridge, &Rc<RefCell<RecordedDraw>>, NonZeroU64, &HostServices),
+    ) {
         let host = HostServices::new();
         let log = Rc::new(RefCell::new(RecordedDraw::default()));
         let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
@@ -1125,19 +1158,24 @@ mod tests {
                     fallback_ctx,
                 }
             };
-            let owner = NonZeroU64::new(2).unwrap_or(NonZeroU64::MIN);
+            let owner = NonZeroU64::new(owner_id).unwrap_or(NonZeroU64::MIN);
             // SAFETY: `rec` and `host` stay live until `view` drops.
             let services =
                 unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
             let Some(mut view) = ScopesPluginView::create(&services) else {
                 panic!("ScopesPluginView::create returned None");
             };
-
             let mut session = SessionBridge::new();
+            f(&mut view, &mut session, &log, owner, &host);
+        });
+    }
 
+    #[test]
+    fn scopes_plugin_view_requests_viz_and_renders_empty_and_populated_frames() {
+        with_recording_view(2, |view, session, log, owner, _host| {
             // Frame 1: no VizFrame published yet -> empty state + RequestViz sent.
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
             assert!(session.viz_demanded());
             {
                 let drawn = log.borrow();
@@ -1172,8 +1210,8 @@ mod tests {
             assert!(session.sync_for_demand(&frame));
             *log.borrow_mut() = RecordedDraw::default();
 
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
             assert!(session.viz_demanded());
             let drawn = log.borrow();
             let lens: Vec<usize> = drawn.polylines.iter().map(Vec::len).collect();
@@ -1198,36 +1236,13 @@ mod tests {
     fn scopes_plugin_view_sanitizes_samples_peaks_flatlines_and_empty_names() {
         use retrovert_messages::VizFrame;
 
-        let host = HostServices::new();
-        let log = Rc::new(RefCell::new(RecordedDraw::default()));
-        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
-        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
-
-        host.with_get_service(|fallback_get, fallback_ctx| {
-            // SAFETY: adapters live for the entire closure.
-            let mut rec = unsafe {
-                RecordingHost {
-                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
-                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
-                    fallback_get,
-                    fallback_ctx,
-                }
-            };
-            let owner = NonZeroU64::new(3).unwrap_or(NonZeroU64::MIN);
-            // SAFETY: `rec` and `host` stay live until `view` drops.
-            let services =
-                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
-            let Some(mut view) = ScopesPluginView::create(&services) else {
-                panic!("ScopesPluginView::create returned None");
-            };
-            let mut session = SessionBridge::new();
-
+        with_recording_view(3, |view, session, log, owner, _host| {
             // 0-channel VizFrame renders empty state.
             session.publish::<VizFrame>(|b| {
                 VizFrame::write(b).channels(0, |_, _| {});
             });
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
             assert!(
                 log.borrow()
                     .texts
@@ -1246,8 +1261,8 @@ mod tests {
                     }
                 });
             });
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
             let drawn = log.borrow();
             assert_eq!(drawn.polylines.len(), 1);
             let expected_h = estimate_canvas_height(DEFAULT_SCOPES_ROW_HEIGHT, 12.0, 8.0, true);
@@ -1270,30 +1285,8 @@ mod tests {
     fn scopes_plugin_view_reacts_to_global_settings_updates() {
         use settings_store::{Layer, SettingKey, SettingValue};
 
-        let host = HostServices::new();
-        let store = host.settings_store();
-        let log = Rc::new(RefCell::new(RecordedDraw::default()));
-        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
-        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
-
-        host.with_get_service(|fallback_get, fallback_ctx| {
-            // SAFETY: adapters live for the entire closure.
-            let mut rec = unsafe {
-                RecordingHost {
-                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
-                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
-                    fallback_get,
-                    fallback_ctx,
-                }
-            };
-            let owner = NonZeroU64::new(4).unwrap_or(NonZeroU64::MIN);
-            // SAFETY: `rec` and `host` stay live until `view` drops.
-            let services =
-                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
-            let Some(mut view) = ScopesPluginView::create(&services) else {
-                panic!("ScopesPluginView::create returned None");
-            };
-
+        with_recording_view(4, |view, session, log, owner, host| {
+            let store = host.settings_store();
             // Settings module was registered globally by `create`.
             assert!(store.borrow().module_view(SCOPES_SETTINGS_MODULE).is_some());
 
@@ -1332,9 +1325,8 @@ mod tests {
                 );
             }
 
-            let mut session = SessionBridge::new();
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.notify_settings_updated(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.notify_settings_updated(view, owner) };
 
             session.publish::<VizFrame>(|b| {
                 VizFrame::write(b).channels(4, |idx, mut ch| {
@@ -1342,8 +1334,8 @@ mod tests {
                     ch.name(&name).peak(0.5).samples(&[0.1, -0.1, 0.2]);
                 });
             });
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
 
             let drawn = log.borrow();
             assert_eq!(drawn.polylines.len(), 2);
@@ -1384,37 +1376,15 @@ mod tests {
 
     #[test]
     fn scopes_plugin_view_renders_all_26_channels_in_scrollable_grid() {
-        let host = HostServices::new();
-        let log = Rc::new(RefCell::new(RecordedDraw::default()));
-        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
-        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
-
-        host.with_get_service(|fallback_get, fallback_ctx| {
-            // SAFETY: adapters live for the entire closure.
-            let mut rec = unsafe {
-                RecordingHost {
-                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
-                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
-                    fallback_get,
-                    fallback_ctx,
-                }
-            };
-            let owner = NonZeroU64::new(5).unwrap_or(NonZeroU64::MIN);
-            // SAFETY: `rec` and `host` stay live until `view` drops.
-            let services =
-                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
-            let Some(mut view) = ScopesPluginView::create(&services) else {
-                panic!("ScopesPluginView::create returned None");
-            };
-            let mut session = SessionBridge::new();
+        with_recording_view(5, |view, session, log, owner, _host| {
             session.publish::<VizFrame>(|b| {
                 VizFrame::write(b).channels(26, |idx, mut ch| {
                     let name = format!("Ch {}", idx + 1);
                     ch.name(&name).peak(0.25).samples(&[0.0, 0.5, -0.5]);
                 });
             });
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
 
             let drawn = log.borrow();
             assert_eq!(drawn.scroll_begins, 1);
@@ -1428,28 +1398,7 @@ mod tests {
 
     #[test]
     fn scopes_plugin_view_channel_strip_renders_visible_slice_and_requests_viz() {
-        let host = HostServices::new();
-        let log = Rc::new(RefCell::new(RecordedDraw::default()));
-        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
-        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
-
-        host.with_get_service(|fallback_get, fallback_ctx| {
-            // SAFETY: adapters live for the entire closure.
-            let mut rec = unsafe {
-                RecordingHost {
-                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
-                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
-                    fallback_get,
-                    fallback_ctx,
-                }
-            };
-            let owner = NonZeroU64::new(6).unwrap_or(NonZeroU64::MIN);
-            // SAFETY: `rec` and `host` stay live until `view` drops.
-            let services =
-                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
-            let Some(mut view) = ScopesPluginView::create(&services) else {
-                panic!("ScopesPluginView::create returned None");
-            };
+        with_recording_view(6, |view, session, log, owner, _host| {
             view.set_layout_mode(ScopesLayoutMode::ChannelStrip(ChannelStripSpec {
                 gutter_width: 52.0,
                 channel_width: 150.0,
@@ -1460,15 +1409,14 @@ mod tests {
                 strip_height: 96.0,
             }));
 
-            let mut session = SessionBridge::new();
             session.publish::<VizFrame>(|b| {
                 VizFrame::write(b).channels(6, |idx, mut ch| {
                     let name = format!("Voice {}", idx + 1);
                     ch.name(&name).peak(0.6).samples(&[0.0, 0.4, -0.4]);
                 });
             });
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
 
             assert!(session.viz_demanded());
             let drawn = log.borrow();
@@ -1486,32 +1434,83 @@ mod tests {
     }
 
     #[test]
+    fn scopes_plugin_view_channel_strip_adapts_tiers_and_narrow_graticule() {
+        with_recording_view(8, |view, session, log, owner, _host| {
+            // 1 populated channel + 1 missing channel (flatline) to cover both trace paths.
+            session.publish::<VizFrame>(|b| {
+                VizFrame::write(b).channels(1, |_, mut ch| {
+                    ch.name("Lead").peak(0.5).samples(&[0.0, 0.4, -0.4]);
+                });
+            });
+
+            let run_at = |view: &mut ScopesPluginView,
+                          session: &mut SessionBridge,
+                          log: &Rc<RefCell<RecordedDraw>>,
+                          channel_width: f32| {
+                *log.borrow_mut() = RecordedDraw::default();
+                view.set_layout_mode(ScopesLayoutMode::ChannelStrip(ChannelStripSpec {
+                    gutter_width: 36.0,
+                    channel_width,
+                    channel_gap: 2.0,
+                    first_channel: 0,
+                    visible_channels: 2,
+                    total_channels: 2,
+                    strip_height: 96.0,
+                }));
+                // SAFETY: `view` was created with `owner` against live recording host.
+                unsafe { session.run_view(view, owner) };
+            };
+
+            // Ultra-compact (< 60px, trace width < 52px): numeric title, no name, no peak bar,
+            // narrow graticule (1 vline per card = 2 total).
+            run_at(view, session, log, 40.0);
+            {
+                let drawn = log.borrow();
+                assert!(drawn.texts.iter().any(|t| t == "01"));
+                assert!(drawn.texts.iter().any(|t| t == "02"));
+                assert!(!drawn.texts.iter().any(|t| t == "CH 01"));
+                assert!(!drawn.texts.iter().any(|t| t == "Lead"));
+                assert!(!drawn.canvas_ids.iter().any(|id| id.starts_with("tracker_peak_")));
+                assert_eq!(drawn.vlines, 2);
+                // 2 cards * 1 grid hline + 1 flatline hline for missing channel 1.
+                assert_eq!(drawn.hlines, 3);
+            }
+
+            // Compact without peak bar (60..80px): `CH 01`, no name, no peak bar, full graticule.
+            run_at(view, session, log, 75.0);
+            {
+                let drawn = log.borrow();
+                assert!(drawn.texts.iter().any(|t| t == "CH 01"));
+                assert!(!drawn.texts.iter().any(|t| t == "Lead"));
+                assert!(!drawn.canvas_ids.iter().any(|id| id.starts_with("tracker_peak_")));
+                assert_eq!(drawn.vlines, 2 * (DEFAULT_GRID_DIVISIONS as usize - 1));
+            }
+
+            // Compact with peak bar (80..110px): `CH 01`, no name, 18px peak bar.
+            run_at(view, session, log, 90.0);
+            {
+                let drawn = log.borrow();
+                assert!(drawn.texts.iter().any(|t| t == "CH 01"));
+                assert!(!drawn.texts.iter().any(|t| t == "Lead"));
+                assert!(drawn.canvas_ids.iter().any(|id| id == "tracker_peak_0"));
+                assert!(drawn.fill_rects.iter().any(|&(w, _)| (w - 18.0).abs() < f32::EPSILON));
+            }
+
+            // Full (>= 110px): `CH 01`, name visible, 28px peak bar.
+            run_at(view, session, log, 150.0);
+            {
+                let drawn = log.borrow();
+                assert!(drawn.texts.iter().any(|t| t == "CH 01"));
+                assert!(drawn.texts.iter().any(|t| t == "Lead"));
+                assert!(drawn.fill_rects.iter().any(|&(w, _)| (w - 28.0).abs() < f32::EPSILON));
+            }
+        });
+    }
+
+    #[test]
     fn scopes_plugin_view_filters_master_channel_for_grid_and_channel_strip() {
-        let host = HostServices::new();
-        let log = Rc::new(RefCell::new(RecordedDraw::default()));
-        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
-        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
-
-        host.with_get_service(|fallback_get, fallback_ctx| {
-            // SAFETY: adapters live for the entire closure.
-            let mut rec = unsafe {
-                RecordingHost {
-                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
-                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
-                    fallback_get,
-                    fallback_ctx,
-                }
-            };
-            let owner = NonZeroU64::new(7).unwrap_or(NonZeroU64::MIN);
-            // SAFETY: `rec` and `host` stay live until `view` drops.
-            let services =
-                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
-            let Some(mut view) = ScopesPluginView::create(&services) else {
-                panic!("ScopesPluginView::create returned None");
-            };
-
+        with_recording_view(7, |view, session, log, owner, _host| {
             let names = ["Master", "Ch 1", "Ch 2", "Ch 3", "Ch 4"];
-            let mut session = SessionBridge::new();
             session.publish::<VizFrame>(|b| {
                 VizFrame::write(b).channels(names.len(), |idx, mut ch| {
                     ch.name(names[idx]).peak(0.5).samples(&[0.0, 0.25, -0.25]);
@@ -1519,8 +1518,8 @@ mod tests {
             });
 
             // Grid mode: Master excluded -> 4 voice cards in 1 row (no scroll, no Master label).
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
             {
                 let drawn = log.borrow();
                 assert_eq!(drawn.polylines.len(), 4);
@@ -1541,8 +1540,8 @@ mod tests {
                 total_channels: 4,
                 strip_height: 96.0,
             }));
-            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
-            unsafe { session.run_view(&mut view, owner) };
+            // SAFETY: `view` was created with `owner` against live recording host.
+            unsafe { session.run_view(view, owner) };
             {
                 let drawn = log.borrow();
                 assert_eq!(drawn.polylines.len(), 4);

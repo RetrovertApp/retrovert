@@ -23,15 +23,19 @@ use crate::views::{
     toggle_pill_colors,
 };
 
-const GUTTER_WIDTH: f32 = 52.0;
-const CHANNEL_GAP: f32 = 6.0;
+const GUTTER_WIDTH: f32 = 36.0;
+const WIDE_CHANNEL_GAP: f32 = 4.0;
+const TIGHT_CHANNEL_GAP: f32 = 2.0;
 const SCOPE_STRIP_HEIGHT: f32 = 96.0;
 const HEADER_BAR_HEIGHT: f32 = 34.0;
 const COLUMN_HEADER_HEIGHT: f32 = 24.0;
 const ROW_HEIGHT: f32 = 20.0;
 const HSCROLL_HEIGHT: f32 = 16.0;
-const CHANNEL_PAD_X: f32 = 8.0;
-const MIN_CHANNEL_WIDTH: f32 = 116.0;
+const WIDE_CHANNEL_PAD_X: f32 = 6.0;
+const TIGHT_CHANNEL_PAD_X: f32 = 3.0;
+const TIGHT_CHANNEL_THRESHOLD: f32 = 96.0;
+const MIN_CHANNEL_WIDTH: f32 = 32.0;
+const MIN_SCOPE_ONLY_WIDTH: f32 = 36.0;
 const MAX_CHANNEL_WIDTH: f32 = 340.0;
 const FALLBACK_CHAR_WIDTH: f32 = 7.5;
 const FALLBACK_GRID_WIDTH: f32 = 1280.0;
@@ -47,6 +51,10 @@ const COLOR_EFFECT: Color = Color::rgb(167, 139, 250);
 pub struct ChannelLayout {
     /// Width of each channel column in logical pixels.
     pub channel_width: f32,
+    /// Horizontal gap between adjacent channel columns in logical pixels.
+    pub channel_gap: f32,
+    /// Horizontal inner padding inside each pattern channel column in logical pixels.
+    pub channel_pad_x: f32,
     /// Number of channels that fit across the viewport.
     pub visible_channels: usize,
     /// Clamped first visible channel index.
@@ -65,7 +73,7 @@ impl ChannelLayout {
         ChannelStripSpec {
             gutter_width: GUTTER_WIDTH,
             channel_width: self.channel_width,
-            channel_gap: CHANNEL_GAP,
+            channel_gap: self.channel_gap,
             first_channel: self.first_channel,
             visible_channels: self.visible_channels,
             total_channels: self.total_channels,
@@ -77,7 +85,7 @@ impl ChannelLayout {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn slot_x(self, slot_index: usize) -> f32 {
-        GUTTER_WIDTH + CHANNEL_GAP + slot_index as f32 * (self.channel_width + CHANNEL_GAP)
+        GUTTER_WIDTH + self.channel_gap + slot_index as f32 * (self.channel_width + self.channel_gap)
     }
 
     /// Maximum valid `first_channel` offset.
@@ -172,7 +180,7 @@ impl TrackerView {
         let avail_w = if prev_grid.found && prev_grid.size.x > 64.0 {
             prev_grid.size.x
         } else if viewport_w > 64.0 {
-            (viewport_w - 32.0).max(MIN_CHANNEL_WIDTH + GUTTER_WIDTH + CHANNEL_GAP)
+            (viewport_w - 16.0).max(MIN_CHANNEL_WIDTH + GUTTER_WIDTH + TIGHT_CHANNEL_GAP)
         } else {
             FALLBACK_GRID_WIDTH
         };
@@ -196,8 +204,8 @@ impl TrackerView {
                     width: grow!(),
                     height: grow!(),
                 },
-                padding: LayoutPadding::from(16),
-                child_gap: 8,
+                padding: LayoutPadding::from(8),
+                child_gap: 6,
                 color: p.canvas,
                 ..LayoutConfig::default()
             },
@@ -265,7 +273,6 @@ impl TrackerView {
         self.first_channel = next.min(max_first);
     }
 
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     fn draw_pattern_grid(
         &mut self,
         data: &TrackerData<'_>,
@@ -311,186 +318,212 @@ impl TrackerView {
                     FALLBACK_GRID_HEIGHT
                 };
 
-                // Handle wheel and keyboard scrolling.
-                let wheel = UiInput::mouse_wheel_delta("tracker_grid");
-                let mods = UiInput::keyboard_modifiers();
-                let shift = mods.contains(KeyModifier::SHIFT);
-                if wheel.x.abs() > 0.01 {
-                    let step = if wheel.x > 0.0 { -1 } else { 1 };
-                    self.scroll_channels_by(step, layout.max_first_channel());
-                } else if shift && wheel.y.abs() > 0.01 {
-                    let step = if wheel.y > 0.0 { -1 } else { 1 };
-                    self.scroll_channels_by(step, layout.max_first_channel());
-                } else if wheel.y.abs() > 0.01 {
-                    let delta = if wheel.y > 0.0 { -3 } else { 3 };
-                    let visible_rows = visible_row_count(grid_h);
-                    if self.follow_playback {
-                        self.manual_top_row =
-                            centered_top_row(data.cursor, visible_rows).saturating_add(delta);
-                        self.follow_playback = false;
-                    } else {
-                        self.manual_top_row = self.manual_top_row.saturating_add(delta);
-                    }
-                    self.manual_top_row = clamp_manual_top_row(
-                        self.manual_top_row,
-                        data.grid.window_lo(),
-                        data.grid.rows(),
-                        visible_rows,
-                    );
-                }
-
-                if !UiInput::text_input_active() {
-                    if UiInput::key_pressed(Key::Left) {
-                        self.scroll_channels_by(-1, layout.max_first_channel());
-                    } else if UiInput::key_pressed(Key::Right) {
-                        self.scroll_channels_by(1, layout.max_first_channel());
-                    }
-                }
-
-                // Draw column header background & separator.
-                Painter::rect(0.0, 0.0, grid_w, COLUMN_HEADER_HEIGHT, p.topbar);
-                Painter::hline(0.0, COLUMN_HEADER_HEIGHT, grid_w, p.border_subtle);
-                Painter::vline(GUTTER_WIDTH, 0.0, grid_h, p.border_subtle);
-
-                let header_text_y = (COLUMN_HEADER_HEIGHT - HEADER_FONT_SIZE) * 0.5;
-                Painter::text_styled(
-                    10.0,
-                    header_text_y,
-                    "ROW",
-                    header_style,
-                    p.text_muted,
-                );
-
-                // Column header labels per visible channel.
-                for slot in 0..layout.visible_channels {
-                    let ch_idx = layout.first_channel + slot;
-                    if ch_idx >= layout.total_channels {
-                        break;
-                    }
-                    let slot_x = layout.slot_x(slot);
-                    if slot > 0 {
-                        Painter::vline(slot_x - CHANNEL_GAP * 0.5, 0.0, grid_h, p.border_subtle);
-                    }
-                    self.scratch_text.clear();
-                    format_column_header(
-                        ch_idx,
-                        data.channel_names.get(ch_idx).map(String::as_str),
-                        data.grid.columns(),
-                        data.column_labels,
-                        layout.fitting_columns,
-                        &mut self.scratch_text,
-                    );
-                    Painter::text_styled(
-                        slot_x + CHANNEL_PAD_X,
-                        header_text_y,
-                        &self.scratch_text,
-                        header_style,
-                        p.text_secondary,
-                    );
-                }
-
-                // Pattern rows.
-                let visible_rows = visible_row_count(grid_h);
-                let top_row = if self.follow_playback {
-                    centered_top_row(data.cursor, visible_rows)
-                } else {
-                    clamp_manual_top_row(
-                        self.manual_top_row,
-                        data.grid.window_lo(),
-                        data.grid.rows(),
-                        visible_rows,
-                    )
-                };
-
-                let cols_per_ch = data.grid.columns().len();
-                let beat_tint = Color::rgba(255, 255, 255, 8);
-                let bar_tint = Color::rgba(255, 255, 255, 16);
-                let row_text_offset_y = (ROW_HEIGHT - MONO_FONT_SIZE) * 0.5;
-                let use_three_digits = data.grid.window_hi().saturating_sub(1) > 0xFF;
-
-                for line in 0..visible_rows {
-                    let row_y = COLUMN_HEADER_HEIGHT + line as f32 * ROW_HEIGHT;
-                    if row_y >= grid_h {
-                        break;
-                    }
-                    let signed_row = top_row + i64::try_from(line).unwrap_or(0);
-                    let Ok(row_idx) = u32::try_from(signed_row) else {
-                        continue;
-                    };
-                    let Some(row_cells) = data.grid.row(row_idx) else {
-                        continue;
-                    };
-
-                    let is_active = row_idx == data.cursor;
-                    if is_active {
-                        Painter::rect(0.0, row_y, grid_w, ROW_HEIGHT, p.row_active);
-                        Painter::hline(0.0, row_y, grid_w, p.accent);
-                        Painter::hline(0.0, row_y + ROW_HEIGHT - 1.0, grid_w, p.accent);
-                    } else if row_idx % 16 == 0 {
-                        Painter::rect(0.0, row_y, grid_w, ROW_HEIGHT, bar_tint);
-                    } else if row_idx % 4 == 0 {
-                        Painter::rect(0.0, row_y, grid_w, ROW_HEIGHT, beat_tint);
-                    }
-
-                    // Row number in gutter.
-                    self.scratch_text.clear();
-                    if use_three_digits {
-                        let _ = write!(self.scratch_text, "{row_idx:03X}");
-                    } else {
-                        let _ = write!(self.scratch_text, "{row_idx:02X}");
-                    }
-                    let row_num_color = if is_active {
-                        p.accent
-                    } else if row_idx % 4 == 0 {
-                        p.text_secondary
-                    } else {
-                        p.text_muted
-                    };
-                    let gutter_text_x = if use_three_digits {
-                        (GUTTER_WIDTH - char_w * 3.0) * 0.5
-                    } else {
-                        (GUTTER_WIDTH - char_w * 2.0) * 0.5
-                    };
-                    Painter::text_styled(
-                        gutter_text_x.max(4.0),
-                        row_y + row_text_offset_y,
-                        &self.scratch_text,
-                        mono_style,
-                        row_num_color,
-                    );
-
-                    // Channel cells.
-                    for slot in 0..layout.visible_channels {
-                        let ch_idx = layout.first_channel + slot;
-                        if ch_idx >= layout.total_channels {
-                            break;
-                        }
-                        let start = ch_idx * cols_per_ch;
-                        let end = start + cols_per_ch;
-                        let Some(ch_cells) = row_cells.get(start..end) else {
-                            continue;
-                        };
-                        format_channel_row(
-                            ch_cells,
-                            data.grid.columns(),
-                            layout.fitting_columns,
-                            p,
-                            is_active,
-                            &mut self.scratch_text,
-                            &mut self.scratch_spans,
-                        );
-                        let cell_x = layout.slot_x(slot) + CHANNEL_PAD_X;
-                        Painter::text_spans(
-                            cell_x,
-                            row_y + row_text_offset_y,
-                            &self.scratch_text,
-                            mono_style,
-                            &self.scratch_spans,
-                        );
-                    }
-                }
+                self.handle_grid_input(data, layout, grid_h);
+                self.draw_column_headers(data, layout, grid_w, grid_h, header_style, p);
+                self.draw_pattern_rows(data, layout, grid_w, grid_h, mono_style, char_w, p);
             },
         );
+    }
+
+    fn handle_grid_input(
+        &mut self,
+        data: &TrackerData<'_>,
+        layout: ChannelLayout,
+        grid_h: f32,
+    ) {
+        let wheel = UiInput::mouse_wheel_delta("tracker_grid");
+        let mods = UiInput::keyboard_modifiers();
+        let shift = mods.contains(KeyModifier::SHIFT);
+        if wheel.x.abs() > 0.01 {
+            let step = if wheel.x > 0.0 { -1 } else { 1 };
+            self.scroll_channels_by(step, layout.max_first_channel());
+        } else if shift && wheel.y.abs() > 0.01 {
+            let step = if wheel.y > 0.0 { -1 } else { 1 };
+            self.scroll_channels_by(step, layout.max_first_channel());
+        } else if wheel.y.abs() > 0.01 {
+            let delta = if wheel.y > 0.0 { -3 } else { 3 };
+            let visible_rows = visible_row_count(grid_h);
+            if self.follow_playback {
+                self.manual_top_row =
+                    centered_top_row(data.cursor, visible_rows).saturating_add(delta);
+                self.follow_playback = false;
+            } else {
+                self.manual_top_row = self.manual_top_row.saturating_add(delta);
+            }
+            self.manual_top_row = clamp_manual_top_row(
+                self.manual_top_row,
+                data.grid.window_lo(),
+                data.grid.rows(),
+                visible_rows,
+            );
+        }
+
+        if !UiInput::text_input_active() {
+            if UiInput::key_pressed(Key::Left) {
+                self.scroll_channels_by(-1, layout.max_first_channel());
+            } else if UiInput::key_pressed(Key::Right) {
+                self.scroll_channels_by(1, layout.max_first_channel());
+            }
+        }
+    }
+
+    fn draw_column_headers(
+        &mut self,
+        data: &TrackerData<'_>,
+        layout: ChannelLayout,
+        grid_w: f32,
+        grid_h: f32,
+        header_style: TextStyle,
+        p: &Palette,
+    ) {
+        Painter::rect(0.0, 0.0, grid_w, COLUMN_HEADER_HEIGHT, p.topbar);
+        Painter::hline(0.0, COLUMN_HEADER_HEIGHT, grid_w, p.border_subtle);
+        Painter::vline(GUTTER_WIDTH, 0.0, grid_h, p.border_subtle);
+
+        let header_text_y = (COLUMN_HEADER_HEIGHT - HEADER_FONT_SIZE) * 0.5;
+        Painter::text_styled(6.0, header_text_y, "ROW", header_style, p.text_muted);
+
+        for slot in 0..layout.visible_channels {
+            let ch_idx = layout.first_channel + slot;
+            if ch_idx >= layout.total_channels {
+                break;
+            }
+            let slot_x = layout.slot_x(slot);
+            if slot > 0 {
+                Painter::vline(
+                    slot_x - layout.channel_gap * 0.5,
+                    0.0,
+                    grid_h,
+                    p.border_subtle,
+                );
+            }
+            self.scratch_text.clear();
+            format_column_header(
+                ch_idx,
+                data.channel_names.get(ch_idx).map(String::as_str),
+                data.grid.columns(),
+                data.column_labels,
+                layout.fitting_columns,
+                &mut self.scratch_text,
+            );
+            Painter::text_styled(
+                slot_x + layout.channel_pad_x,
+                header_text_y,
+                &self.scratch_text,
+                header_style,
+                p.text_secondary,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+    fn draw_pattern_rows(
+        &mut self,
+        data: &TrackerData<'_>,
+        layout: ChannelLayout,
+        grid_w: f32,
+        grid_h: f32,
+        mono_style: TextStyle,
+        char_w: f32,
+        p: &Palette,
+    ) {
+        let visible_rows = visible_row_count(grid_h);
+        let top_row = if self.follow_playback {
+            centered_top_row(data.cursor, visible_rows)
+        } else {
+            clamp_manual_top_row(
+                self.manual_top_row,
+                data.grid.window_lo(),
+                data.grid.rows(),
+                visible_rows,
+            )
+        };
+
+        let cols_per_ch = data.grid.columns().len();
+        let beat_tint = Color::rgba(255, 255, 255, 8);
+        let bar_tint = Color::rgba(255, 255, 255, 16);
+        let row_text_offset_y = (ROW_HEIGHT - MONO_FONT_SIZE) * 0.5;
+        let use_three_digits = data.grid.window_hi().saturating_sub(1) > 0xFF;
+
+        for line in 0..visible_rows {
+            let row_y = COLUMN_HEADER_HEIGHT + line as f32 * ROW_HEIGHT;
+            if row_y >= grid_h {
+                break;
+            }
+            let signed_row = top_row + i64::try_from(line).unwrap_or(0);
+            let Ok(row_idx) = u32::try_from(signed_row) else {
+                continue;
+            };
+            let Some(row_cells) = data.grid.row(row_idx) else {
+                continue;
+            };
+
+            let is_active = row_idx == data.cursor;
+            if is_active {
+                Painter::rect(0.0, row_y, grid_w, ROW_HEIGHT, p.row_active);
+                Painter::hline(0.0, row_y, grid_w, p.accent);
+                Painter::hline(0.0, row_y + ROW_HEIGHT - 1.0, grid_w, p.accent);
+            } else if row_idx % 16 == 0 {
+                Painter::rect(0.0, row_y, grid_w, ROW_HEIGHT, bar_tint);
+            } else if row_idx % 4 == 0 {
+                Painter::rect(0.0, row_y, grid_w, ROW_HEIGHT, beat_tint);
+            }
+
+            self.scratch_text.clear();
+            if use_three_digits {
+                let _ = write!(self.scratch_text, "{row_idx:03X}");
+            } else {
+                let _ = write!(self.scratch_text, "{row_idx:02X}");
+            }
+            let row_num_color = if is_active {
+                p.accent
+            } else if row_idx % 4 == 0 {
+                p.text_secondary
+            } else {
+                p.text_muted
+            };
+            let gutter_text_x = if use_three_digits {
+                (GUTTER_WIDTH - char_w * 3.0) * 0.5
+            } else {
+                (GUTTER_WIDTH - char_w * 2.0) * 0.5
+            };
+            Painter::text_styled(
+                gutter_text_x.max(4.0),
+                row_y + row_text_offset_y,
+                &self.scratch_text,
+                mono_style,
+                row_num_color,
+            );
+
+            for slot in 0..layout.visible_channels {
+                let ch_idx = layout.first_channel + slot;
+                if ch_idx >= layout.total_channels {
+                    break;
+                }
+                let start = ch_idx * cols_per_ch;
+                let end = start + cols_per_ch;
+                let Some(ch_cells) = row_cells.get(start..end) else {
+                    continue;
+                };
+                format_channel_row(
+                    ch_cells,
+                    data.grid.columns(),
+                    layout.fitting_columns,
+                    p,
+                    is_active,
+                    &mut self.scratch_text,
+                    &mut self.scratch_spans,
+                );
+                let cell_x = layout.slot_x(slot) + layout.channel_pad_x;
+                Painter::text_spans(
+                    cell_x,
+                    row_y + row_text_offset_y,
+                    &self.scratch_text,
+                    mono_style,
+                    &self.scratch_spans,
+                );
+            }
+        }
     }
 }
 
@@ -535,23 +568,18 @@ fn draw_tracker_header(
                 text_ui(&track.title, fonts.ui, 12, p.text_primary);
             }
 
-            let rows_len = data.grid.rows();
-            let pos = if rows_len > 0 && data.grid.window_lo() == 0 {
-                format!(
-                    "ORD {:02X} · PAT {:02X} · ROW {:02X}/{:02X}",
-                    snap.order, snap.pattern, data.cursor, rows_len
-                )
-            } else if rows_len > 0 {
-                format!(
-                    "ORD {:02X} · PAT {:02X} · ROW {:02X}",
-                    snap.order, snap.pattern, data.cursor
-                )
-            } else {
-                format!(
-                    "ORD {:02X} · PAT {:02X} · ROW {:02X}",
-                    snap.order, snap.pattern, snap.row
-                )
-            };
+            let pos = format_tracker_position(
+                snap.order,
+                snap.pattern,
+                if data.grid.rows() > 0 {
+                    data.cursor
+                } else {
+                    snap.row
+                },
+                data.grid.window_lo(),
+                data.grid.rows(),
+                data.grid.row_capacity(),
+            );
             text_ui(&pos, fonts.mono, 11, p.text_secondary);
 
             spacer_grow();
@@ -631,31 +659,24 @@ fn draw_empty_tracker_state(
             ..LayoutConfig::default()
         },
         || {
-            if snap.active_track().is_none() {
-                text_tracked("NO PATTERN LOADED", fonts.mono, 12, p.text_secondary, 1);
-                text_ui(
+            let (title, body) = if snap.active_track().is_none() {
+                (
+                    "NO PATTERN LOADED",
                     "Open a tracker module (.MOD, .XM, .IT, .S3M) to view live pattern rows and channel scopes.",
-                    fonts.ui,
-                    12,
-                    p.text_muted,
-                );
+                )
             } else if has_scopes {
-                text_tracked("NO SYNCHRONIZED PATTERN VIEW", fonts.mono, 12, p.text_secondary, 1);
-                text_ui(
+                (
+                    "NO SYNCHRONIZED PATTERN VIEW",
                     "This decoder exposes voice scopes above, but does not provide a synchronized pattern grid.",
-                    fonts.ui,
-                    12,
-                    p.text_muted,
-                );
+                )
             } else {
-                text_tracked("WAITING FOR PATTERN DATA", fonts.mono, 12, p.text_secondary, 1);
-                text_ui(
+                (
+                    "WAITING FOR PATTERN DATA",
                     "Pattern rows will appear here once playback starts.",
-                    fonts.ui,
-                    12,
-                    p.text_muted,
-                );
-            }
+                )
+            };
+            text_tracked(title, fonts.mono, 12, p.text_secondary, 1);
+            text_ui(body, fonts.ui, 12, p.text_muted);
         },
     );
 }
@@ -732,6 +753,10 @@ fn measure_char_width(style: TextStyle) -> f32 {
 }
 
 /// Computes column widths, visible channel count, and clamped horizontal offset.
+///
+/// Adapts tightly to the available horizontal space so all channels fit on screen
+/// whenever each channel can hold at least its leading column (shrinking gaps,
+/// padding, and trailing columns before falling back to horizontal scrolling).
 #[must_use]
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn compute_channel_layout(
@@ -749,6 +774,8 @@ pub fn compute_channel_layout(
     if total_channels == 0 {
         return ChannelLayout {
             channel_width: MIN_CHANNEL_WIDTH,
+            channel_gap: WIDE_CHANNEL_GAP,
+            channel_pad_x: WIDE_CHANNEL_PAD_X,
             visible_channels: 0,
             first_channel: 0,
             total_channels: 0,
@@ -756,45 +783,92 @@ pub fn compute_channel_layout(
         };
     }
 
-    let total_chars: usize = columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| usize::from(c.width) + usize::from(i > 0))
-        .sum();
-    let natural_w = (total_chars as f32 * char_w + CHANNEL_PAD_X * 2.0)
-        .clamp(MIN_CHANNEL_WIDTH, MAX_CHANNEL_WIDTH);
-
-    let usable_w = (avail_w - GUTTER_WIDTH - CHANNEL_GAP).max(natural_w);
-    let needed_for_all =
-        total_channels as f32 * natural_w + total_channels.saturating_sub(1) as f32 * CHANNEL_GAP;
-
-    let (channel_width, visible_channels) = if needed_for_all <= usable_w {
-        let expanded = ((usable_w - total_channels.saturating_sub(1) as f32 * CHANNEL_GAP)
-            / total_channels as f32)
-            .clamp(natural_w, MAX_CHANNEL_WIDTH);
-        (expanded.floor(), total_channels)
+    let min_channel_w_tight = if let Some(first) = columns.first() {
+        (f32::from(first.width) * char_w + TIGHT_CHANNEL_PAD_X * 2.0)
+            .clamp(MIN_CHANNEL_WIDTH, MAX_CHANNEL_WIDTH)
     } else {
-        let step = natural_w + CHANNEL_GAP;
-        let visible = (((usable_w + CHANNEL_GAP) / step).floor() as usize)
+        MIN_SCOPE_ONLY_WIDTH
+    };
+    let min_channel_w_wide = if let Some(first) = columns.first() {
+        (f32::from(first.width) * char_w + WIDE_CHANNEL_PAD_X * 2.0)
+            .clamp(MIN_CHANNEL_WIDTH, MAX_CHANNEL_WIDTH)
+    } else {
+        MIN_SCOPE_ONLY_WIDTH
+    };
+
+    let gaps_count = total_channels.saturating_sub(1) as f32;
+    let usable_wide = (avail_w - GUTTER_WIDTH - WIDE_CHANNEL_GAP).max(min_channel_w_wide);
+    let per_ch_wide = (usable_wide - gaps_count * WIDE_CHANNEL_GAP) / total_channels as f32;
+
+    let usable_tight = (avail_w - GUTTER_WIDTH - TIGHT_CHANNEL_GAP).max(min_channel_w_tight);
+    let per_ch_tight = (usable_tight - gaps_count * TIGHT_CHANNEL_GAP) / total_channels as f32;
+
+    let fit_for = |width: f32, pad_x: f32| {
+        let inner_chars = ((width - pad_x * 2.0).max(char_w) / char_w).floor() as usize;
+        columns_fitting(columns, inner_chars)
+    };
+
+    let wide_w = per_ch_wide.min(MAX_CHANNEL_WIDTH).floor();
+    let tight_w = per_ch_tight.min(MAX_CHANNEL_WIDTH).floor();
+    let use_wide = per_ch_wide >= TIGHT_CHANNEL_THRESHOLD
+        && per_ch_wide >= min_channel_w_wide
+        && fit_for(wide_w, WIDE_CHANNEL_PAD_X) >= fit_for(tight_w, TIGHT_CHANNEL_PAD_X);
+
+    let (channel_width, channel_gap, channel_pad_x, visible_channels) = if use_wide {
+        (wide_w, WIDE_CHANNEL_GAP, WIDE_CHANNEL_PAD_X, total_channels)
+    } else if per_ch_tight >= min_channel_w_tight {
+        (
+            tight_w,
+            TIGHT_CHANNEL_GAP,
+            TIGHT_CHANNEL_PAD_X,
+            total_channels,
+        )
+    } else {
+        let step = min_channel_w_tight + TIGHT_CHANNEL_GAP;
+        let visible = (((usable_tight + TIGHT_CHANNEL_GAP) / step).floor() as usize)
             .max(1)
             .min(total_channels);
-        let filled = ((usable_w - visible.saturating_sub(1) as f32 * CHANNEL_GAP) / visible as f32)
-            .clamp(natural_w, MAX_CHANNEL_WIDTH);
-        (filled.floor(), visible)
+        let filled = ((usable_tight - visible.saturating_sub(1) as f32 * TIGHT_CHANNEL_GAP)
+            / visible as f32)
+            .clamp(min_channel_w_tight, MAX_CHANNEL_WIDTH);
+        (
+            filled.floor(),
+            TIGHT_CHANNEL_GAP,
+            TIGHT_CHANNEL_PAD_X,
+            visible,
+        )
     };
 
     let max_first = total_channels.saturating_sub(visible_channels);
     let clamped_first = first_channel.min(max_first);
-    let inner_chars = ((channel_width - CHANNEL_PAD_X * 2.0).max(char_w) / char_w).floor() as usize;
-    let fitting_columns = columns_fitting(columns, inner_chars);
+    let fitting_columns = fit_for(channel_width, channel_pad_x);
 
     ChannelLayout {
         channel_width,
+        channel_gap,
+        channel_pad_x,
         visible_channels,
         first_channel: clamped_first,
         total_channels,
         fitting_columns,
     }
+}
+
+fn format_tracker_position(
+    order: u8,
+    pattern: u8,
+    row: u32,
+    window_lo: u32,
+    rows_len: usize,
+    row_capacity: usize,
+) -> String {
+    let mut out = format!("ORD {order:02X} · PAT {pattern:02X} · ROW {row:02X}");
+    // Omit the total when the window slid or filled the entire row budget, since the
+    // host clamps oversized patterns to `pattern_row_budget` and the full length is unknown.
+    if window_lo == 0 && rows_len > 0 && rows_len < row_capacity {
+        let _ = write!(out, "/{rows_len:02X}");
+    }
+    out
 }
 
 fn columns_fitting(columns: &[GridColumn], chars: usize) -> usize {
@@ -970,47 +1044,99 @@ mod tests {
     use retrovert_host::ffi::playback::RVColumnKind;
 
     fn standard_columns() -> Vec<GridColumn> {
-        vec![
-            GridColumn {
-                width: 3,
-                kind: RVColumnKind::Note,
-            },
-            GridColumn {
-                width: 2,
-                kind: RVColumnKind::Instrument,
-            },
-            GridColumn {
-                width: 3,
-                kind: RVColumnKind::Volume,
-            },
-            GridColumn {
-                width: 3,
-                kind: RVColumnKind::Effect,
-            },
+        [
+            (3, RVColumnKind::Note),
+            (2, RVColumnKind::Instrument),
+            (3, RVColumnKind::Volume),
+            (3, RVColumnKind::Effect),
         ]
+        .into_iter()
+        .map(|(width, kind)| GridColumn { width, kind })
+        .collect()
     }
 
     #[test]
-    fn channel_layout_fits_four_channels_without_scroll_and_clamps_overflow() {
+    fn channel_layout_adapts_tightly_to_fit_many_channels_and_scrolls_only_on_extreme_overflow() {
         let cols = standard_columns();
         let four = compute_channel_layout(1200.0, 4, &cols, 8.0, 3);
         assert_eq!(four.visible_channels, 4);
         assert_eq!(four.first_channel, 0);
         assert_eq!(four.fitting_columns, 4);
-        assert!(four.channel_width >= MIN_CHANNEL_WIDTH);
+        assert_eq!(four.channel_gap, WIDE_CHANNEL_GAP);
+        assert!(four.channel_width >= TIGHT_CHANNEL_THRESHOLD);
         assert!(four.channel_width <= MAX_CHANNEL_WIDTH);
 
-        let sixteen = compute_channel_layout(900.0, 16, &cols, 8.0, 99);
-        assert!(sixteen.visible_channels < 16);
-        assert!(sixteen.visible_channels >= 1);
-        assert_eq!(sixteen.first_channel, 16 - sixteen.visible_channels);
+        // 16 channels on 1280px fit all at once with tight spacing and trimmed trailing columns.
+        let sixteen = compute_channel_layout(1280.0, 16, &cols, 7.5, 5);
+        assert_eq!(sixteen.visible_channels, 16);
+        assert_eq!(sixteen.first_channel, 0);
+        assert_eq!(sixteen.fitting_columns, 2);
+        assert_eq!(sixteen.channel_gap, TIGHT_CHANNEL_GAP);
         assert_eq!(
             sixteen.to_scope_strip().channel_width,
             sixteen.channel_width
         );
+        assert_eq!(sixteen.to_scope_strip().channel_gap, sixteen.channel_gap);
+
+        // 64 channels on 900px cannot all fit even at MIN_CHANNEL_WIDTH, so scroll activates.
+        let sixty_four = compute_channel_layout(900.0, 64, &cols, 8.0, 99);
+        assert!(sixty_four.visible_channels < 64);
+        assert!(sixty_four.visible_channels >= 1);
+        assert_eq!(sixty_four.first_channel, 64 - sixty_four.visible_channels);
         assert_eq!(
-            sixteen.to_scope_strip().first_channel,
-            sixteen.first_channel
+            sixty_four.to_scope_strip().first_channel,
+            sixty_four.first_channel
+        );
+
+        // Scope-only tracks (no pattern columns) use MIN_SCOPE_ONLY_WIDTH.
+        let scope_only = compute_channel_layout(400.0, 20, &[], 8.0, 0);
+        assert_eq!(scope_only.fitting_columns, 0);
+        assert!(scope_only.channel_width >= MIN_SCOPE_ONLY_WIDTH);
+        assert!(scope_only.visible_channels < 20);
+    }
+
+    #[test]
+    fn channel_layout_prefers_tight_mode_when_wide_padding_would_drop_a_column() {
+        let cols = standard_columns();
+        // 10 channels at 1150px with 7.2px glyphs: wide mode would be >= 96px but its extra
+        // gap + padding drops the 4th column (Effect), whereas tight mode fits all 4.
+        let ten = compute_channel_layout(1150.0, 10, &cols, 7.2, 0);
+        assert_eq!(ten.visible_channels, 10);
+        assert_eq!(ten.channel_gap, TIGHT_CHANNEL_GAP);
+        assert_eq!(ten.fitting_columns, 4);
+
+        // Wide first column (12 chars * 7.5px = 90px): 97px wide mode has only 85px inner
+        // width with wide padding, so tight mode is chosen instead.
+        let wide_first = [GridColumn {
+            width: 12,
+            kind: RVColumnKind::Custom,
+        }];
+        let four_wide = compute_channel_layout(440.0, 4, &wide_first, 7.5, 0);
+        assert_eq!(four_wide.channel_gap, TIGHT_CHANNEL_GAP);
+        assert_eq!(four_wide.visible_channels, 4);
+    }
+
+    #[test]
+    fn format_tracker_position_omits_total_when_window_slides_or_hits_budget() {
+        // Full 64-row pattern inside a 1024-row buffer shows `/40`.
+        assert_eq!(
+            format_tracker_position(1, 2, 0x10, 0, 64, 1_024),
+            "ORD 01 · PAT 02 · ROW 10/40"
+        );
+        // Window filled the row budget (possible truncation from e.g. 1714 rows): omit total.
+        assert_eq!(
+            format_tracker_position(1, 2, 0x10, 0, 1_024, 1_024),
+            "ORD 01 · PAT 02 · ROW 10"
+        );
+        // Slid window (`window_lo > 0`): omit total.
+        assert_eq!(
+            format_tracker_position(1, 2, 0x250, 88, 1_024, 1_024),
+            "ORD 01 · PAT 02 · ROW 250"
+        );
+        // Empty grid: omit total.
+        assert_eq!(
+            format_tracker_position(0, 0, 0, 0, 0, 0),
+            "ORD 00 · PAT 00 · ROW 00"
         );
     }
 
@@ -1078,8 +1204,9 @@ mod tests {
 
         let multi_ch = compute_channel_layout(900.0, 8, &sixteen_cols, 8.0, 0);
         assert!(multi_ch.channel_width <= MAX_CHANNEL_WIDTH);
-        assert!(multi_ch.visible_channels >= 1);
-        assert!(multi_ch.visible_channels < 8);
+        assert_eq!(multi_ch.visible_channels, 8);
+        assert!(multi_ch.fitting_columns >= 1);
+        assert!(multi_ch.fitting_columns < 16);
 
         // Single column with u8::MAX char_width must also clamp safely.
         let huge_col = [GridColumn {

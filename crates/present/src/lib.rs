@@ -246,6 +246,15 @@ impl PatternGrid {
         self.rows
     }
 
+    /// Maximum rows reserved in this grid's backing buffer.
+    #[must_use]
+    pub fn row_capacity(&self) -> usize {
+        self.channels
+            .checked_mul(self.columns.len())
+            .and_then(|stride| self.cells.len().checked_div(stride))
+            .unwrap_or(0)
+    }
+
     /// The first row of the window, in pattern rows.
     #[must_use]
     pub fn window_lo(&self) -> u32 {
@@ -716,6 +725,12 @@ mod tests {
         g.key = Some((0, 1, 0, 4));
         g.load(0, 1, &[cell("C-4"); 6]);
         assert_eq!(g.key, None);
+    }
+
+    #[test]
+    fn pattern_grid_row_capacity_handles_empty_and_allocated_grids() {
+        assert_eq!(PatternGrid::empty().row_capacity(), 0);
+        assert_eq!(grid().row_capacity(), 4);
     }
 
     #[test]

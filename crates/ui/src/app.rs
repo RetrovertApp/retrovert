@@ -74,7 +74,6 @@ pub struct RetrovertUi {
     settings_view: SettingsView,
     tracker_view: TrackerView,
     tracker_pattern: PatternGrid,
-    tracker_pattern_row_budget: usize,
     tracker_channel_names: Vec<String>,
     tracker_column_labels: Vec<String>,
     tracker_scope_channels: usize,
@@ -117,7 +116,6 @@ impl RetrovertUi {
             settings_view: SettingsView::new(),
             tracker_view: TrackerView::new(),
             tracker_pattern: PatternGrid::empty(),
-            tracker_pattern_row_budget: 0,
             tracker_channel_names: Vec::new(),
             tracker_column_labels: Vec::new(),
             tracker_scope_channels: 0,
@@ -611,7 +609,6 @@ impl RetrovertUi {
 
     fn clear_tracker_state(&mut self) {
         self.tracker_pattern = PatternGrid::empty();
-        self.tracker_pattern_row_budget = 0;
         self.tracker_channel_names.clear();
         self.tracker_column_labels.clear();
         self.tracker_scope_channels = 0;
@@ -750,16 +747,14 @@ impl RetrovertUi {
                 let src = &shared.pattern_grid;
                 if src.channels() == 0 {
                     self.tracker_pattern = PatternGrid::empty();
-                    self.tracker_pattern_row_budget = 0;
                 } else {
                     if self.tracker_pattern.channels() != src.channels()
                         || self.tracker_pattern.columns() != src.columns()
-                        || self.tracker_pattern_row_budget < src.rows()
+                        || self.tracker_pattern.row_capacity() < src.rows()
                     {
                         let budget = src.rows().max(1_024);
                         self.tracker_pattern =
                             PatternGrid::new(src.channels(), src.columns(), budget);
-                        self.tracker_pattern_row_budget = budget;
                     }
                     self.tracker_pattern.copy_from(src);
                 }
