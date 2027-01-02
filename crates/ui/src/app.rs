@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
@@ -11,11 +12,15 @@ use crate::demo::DemoSession;
 use crate::file_dialog::PendingFileDialog;
 use crate::font::UiFonts;
 use crate::model::{CoverArtKey, RepeatMode, ThemeKind, TrackMeta, UiCommand, UiSnapshot};
-use crate::player_session::{AudioSession, CatalogStatus, SharedAudioFrame, WorkerStatus};
+use crate::player_session::{
+    AudioSession, CatalogStatus, SharedAudioFrame, WorkerStatus, collect_plugin_writes,
+    reconcile_plugin_modules,
+};
 use crate::services::HostServices;
 use crate::session::{SessionBridge, SessionCommand};
 use crate::theme::{Palette, apply_flowi_theme};
 use crate::views::scopes_plugin::ScopesPluginView;
+use crate::views::settings::SettingsView;
 use crate::views::transport_plugin::TransportPluginView;
 use crate::views::{chrome, container_auto, sleeve};
 
@@ -25,11 +30,26 @@ struct MountedView<V> {
 }
 
 impl<V: View> MountedView<V> {
+    #[allow(unsafe_code)]
     fn run(&mut self, host_services: &HostServices, bridge: &mut SessionBridge) {
         host_services.begin_view();
-        bridge.run_view(&mut self.view, self.owner_id);
+        // SAFETY: `self.view` was constructed via `create_view` with `self.owner_id` against
+        // `host_services`, which outlives `self` on the UI thread.
+        unsafe { bridge.run_view(&mut self.view, self.owner_id) };
         host_services.end_view();
     }
+
+    #[allow(unsafe_code)]
+    fn notify_settings_updated(&mut self, bridge: &mut SessionBridge) {
+        // SAFETY: `self.view` was constructed via `create_view` with `self.owner_id` against
+        // `RetrovertUi::host_services`, which outlives `self` on the UI thread.
+        unsafe { bridge.notify_settings_updated(&mut self.view, self.owner_id) };
+    }
+}
+
+enum FileDialogTarget {
+    OpenTracks,
+    Setting { module: String, id: String },
 }
 
 /// Interactive Retrovert desktop UI driven by `flowi`, `playlist-engine`, and [`AudioSession`].
@@ -40,6 +60,7 @@ pub struct RetrovertUi {
     real_snapshot: Option<UiSnapshot>,
     audio: AudioSession,
     file_dialog: PendingFileDialog,
+    file_dialog_target: FileDialogTarget,
     fonts: UiFonts,
     assets: CoverAssets,
     applied_theme: Option<ThemeKind>,
@@ -49,6 +70,9 @@ pub struct RetrovertUi {
     handled_finish_req_id: u64,
     last_dir: Option<PathBuf>,
     last_capture_enabled: Option<bool>,
+    show_settings: bool,
+    settings_view: SettingsView,
+    plugin_settings_modules: HashSet<String>,
     // Declared before `host_services` so plugin views drop before their borrowed service vtables.
     scopes_view: Option<MountedView<ScopesPluginView>>,
     transport_view: Option<MountedView<TransportPluginView>>,
@@ -67,13 +91,15 @@ impl RetrovertUi {
     ) -> Self {
         let host_services = HostServices::new();
         let scopes_view = NonZeroU64::new(2).and_then(|owner_id| {
-            create_view(&host_services, ScopesPluginView::create)
+            create_view(&host_services, owner_id, ScopesPluginView::create)
                 .map(|view| MountedView { view, owner_id })
         });
         let transport_view =
-            create_view(&host_services, TransportPluginView::create).map(|view| MountedView {
-                view,
-                owner_id: NonZeroU64::MIN,
+            create_view(&host_services, NonZeroU64::MIN, TransportPluginView::create).map(|view| {
+                MountedView {
+                    view,
+                    owner_id: NonZeroU64::MIN,
+                }
             });
         let mut ui = Self {
             demo: DemoSession::new(),
@@ -82,6 +108,7 @@ impl RetrovertUi {
             real_snapshot: None,
             audio,
             file_dialog: PendingFileDialog::default(),
+            file_dialog_target: FileDialogTarget::OpenTracks,
             fonts,
             assets,
             applied_theme: None,
@@ -91,6 +118,9 @@ impl RetrovertUi {
             handled_finish_req_id: 0,
             last_dir: std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Music")),
             last_capture_enabled: None,
+            show_settings: false,
+            settings_view: SettingsView::new(),
+            plugin_settings_modules: HashSet::new(),
             scopes_view,
             transport_view,
             session_bridge: SessionBridge::new(),
@@ -100,6 +130,14 @@ impl RetrovertUi {
             ui.open_paths(initial_files);
         }
         ui
+    }
+
+    /// Shows or hides the settings view, optionally selecting a module by id.
+    pub fn open_settings(&mut self, module_id: Option<&str>) {
+        self.show_settings = true;
+        if let Some(id) = module_id {
+            self.settings_view.select_module(id);
+        }
     }
 
     /// Appends `paths` (expanding directories) to the active playlist and starts
@@ -160,13 +198,57 @@ impl RetrovertUi {
         self.start_playlist_at(pl_id, first_id, 0);
     }
 
-    /// Advances state for one frame and emits the `flowi` layout tree.
-    pub fn tick_and_draw(&mut self, dt_sec: f32) {
-        if let Some(picked) = self.file_dialog.poll() {
-            if !picked.is_empty() {
-                self.open_paths(picked);
+    fn poll_file_dialog(&mut self) {
+        let Some(picked) = self.file_dialog.poll() else {
+            return;
+        };
+        let target = std::mem::replace(&mut self.file_dialog_target, FileDialogTarget::OpenTracks);
+        match target {
+            FileDialogTarget::OpenTracks => {
+                if !picked.is_empty() {
+                    self.open_paths(picked);
+                }
+            }
+            FileDialogTarget::Setting { module, id } => {
+                if let Some(path) = picked.into_iter().next() {
+                    if let Some(utf8) = path.to_str() {
+                        self.settings_view
+                            .set_file_value(&module, &id, utf8.to_owned());
+                    } else {
+                        log::warn!(
+                            "settings: ignoring non-UTF-8 file path for {module}.{id}: {}",
+                            path.display()
+                        );
+                    }
+                }
             }
         }
+    }
+
+    fn start_pending_file_picker(&mut self) {
+        let Some(req) = self.settings_view.take_file_picker_request() else {
+            return;
+        };
+        let start_dir = Path::new(&req.current)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .or(self.last_dir.as_deref());
+        if self
+            .file_dialog
+            .open_single_file(&req.title, &req.extensions, start_dir)
+        {
+            self.file_dialog_target = FileDialogTarget::Setting {
+                module: req.module,
+                id: req.id,
+            };
+        }
+    }
+
+    /// Advances state for one frame and emits the `flowi` layout tree.
+    pub fn tick_and_draw(&mut self, dt_sec: f32) {
+        self.poll_file_dialog();
+
+        self.sync_plugin_settings();
 
         if self.real_snapshot.is_some() {
             self.sync_from_audio();
@@ -209,20 +291,31 @@ impl RetrovertUi {
                     ..LayoutConfig::default()
                 },
                 || {
-                    chrome::draw_top_bar(&catalog, &palette, &self.fonts, &mut commands);
-                    chrome::draw_sub_bar(snap, &palette, &self.fonts, &mut commands);
-                    sleeve::draw_sleeve_workspace(
-                        snap,
+                    chrome::draw_top_bar(
+                        &catalog,
+                        self.show_settings,
                         &palette,
                         &self.fonts,
-                        &self.assets,
                         &mut commands,
-                        || {
-                            if let Some(view) = self.scopes_view.as_mut() {
-                                view.run(&self.host_services, &mut self.session_bridge);
-                            }
-                        },
                     );
+                    if self.show_settings {
+                        let store = self.host_services.settings_store();
+                        self.settings_view.draw(&store.borrow(), &palette, &self.fonts);
+                    } else {
+                        chrome::draw_sub_bar(snap, &palette, &self.fonts, &mut commands);
+                        sleeve::draw_sleeve_workspace(
+                            snap,
+                            &palette,
+                            &self.fonts,
+                            &self.assets,
+                            &mut commands,
+                            || {
+                                if let Some(view) = self.scopes_view.as_mut() {
+                                    view.run(&self.host_services, &mut self.session_bridge);
+                                }
+                            },
+                        );
+                    }
                     if let Some(view) = self.transport_view.as_mut() {
                         view.run(&self.host_services, &mut self.session_bridge);
                     }
@@ -236,6 +329,9 @@ impl RetrovertUi {
                 },
             );
         }
+
+        self.start_pending_file_picker();
+        self.flush_settings_updates();
 
         let capture_needed = capture_enabled(
             self.real_snapshot.is_some(),
@@ -251,6 +347,56 @@ impl RetrovertUi {
         }
         for cmd in commands {
             self.handle_command(cmd);
+        }
+    }
+
+    /// Reconciles playback-plugin settings schemas into the shared global
+    /// [`SettingsStore`], preserving valid customized values and pruning removed plugins.
+    fn sync_plugin_settings(&mut self) {
+        let Some(modules) = self.audio.take_plugin_settings() else {
+            return;
+        };
+        let store = self.host_services.settings_store();
+        let mut store_mut = store.borrow_mut();
+        let corrected =
+            reconcile_plugin_modules(&mut store_mut, &mut self.plugin_settings_modules, &modules);
+        let plugin_updates: Vec<_> = corrected
+            .into_iter()
+            .map(|id| {
+                let writes = collect_plugin_writes(&store_mut, &id);
+                (id, writes)
+            })
+            .collect();
+        drop(store_mut);
+        for (reg_id, writes) in plugin_updates {
+            self.audio.set_plugin_settings(reg_id, writes);
+        }
+    }
+
+    /// Commits pending Settings UI edits in memory, forwards playback-plugin changes to
+    /// the audio worker, and dispatches `settings_updated` to mounted views. Disk
+    /// persistence (`take_dirty_writes` / `apply_loaded`) is a separate host follow-up.
+    fn flush_settings_updates(&mut self) {
+        let store = self.host_services.settings_store();
+        let mut store_mut = store.borrow_mut();
+        self.settings_view.apply_pending(&mut store_mut);
+        let changed = store_mut.take_changed_modules();
+        let plugin_updates: Vec<_> = changed
+            .iter()
+            .filter(|id| self.plugin_settings_modules.contains(*id))
+            .map(|id| (id.clone(), collect_plugin_writes(&store_mut, id)))
+            .collect();
+        drop(store_mut);
+        for (reg_id, writes) in plugin_updates {
+            self.audio.set_plugin_settings(reg_id, writes);
+        }
+        if !changed.is_empty() {
+            if let Some(view) = self.scopes_view.as_mut() {
+                view.notify_settings_updated(&mut self.session_bridge);
+            }
+            if let Some(view) = self.transport_view.as_mut() {
+                view.notify_settings_updated(&mut self.session_bridge);
+            }
         }
     }
 
@@ -379,11 +525,17 @@ impl RetrovertUi {
 
     fn handle_command(&mut self, cmd: UiCommand) {
         if matches!(cmd, UiCommand::OpenFile) {
-            self.file_dialog.open_files(self.last_dir.as_deref());
+            if self.file_dialog.open_files(self.last_dir.as_deref()) {
+                self.file_dialog_target = FileDialogTarget::OpenTracks;
+            }
             return;
         }
         if matches!(cmd, UiCommand::CheckPluginUpdates) {
             self.audio.check_plugin_updates();
+            return;
+        }
+        if matches!(cmd, UiCommand::ToggleSettings) {
+            self.show_settings = !self.show_settings;
             return;
         }
         if self.real_snapshot.is_none() {
@@ -614,12 +766,13 @@ fn playlist_mode_for(repeat: RepeatMode) -> Mode {
 #[allow(unsafe_code)]
 fn create_view<V>(
     host_services: &HostServices,
+    owner_id: NonZeroU64,
     ctor: impl FnOnce(&Services<'_>) -> Option<V>,
 ) -> Option<V> {
     host_services.with_get_service(|get_service, ptr| {
         // SAFETY: `get_service` and `ptr` stay valid until `host_services` is dropped, and
         // plugin views are declared before `host_services` in `RetrovertUi` so they drop first.
-        let services = unsafe { Services::new(Some(get_service), ptr) };
+        let services = unsafe { Services::with_owner(Some(get_service), ptr, owner_id) };
         ctor(&services)
     })
 }

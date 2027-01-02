@@ -1,0 +1,12 @@
+[package]
+name = "settings-store"
+version.workspace = true
+edition = "2024"
+repository.workspace = true
+description = "Declarative, scoped settings store with v2 delta JSON persistence"
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

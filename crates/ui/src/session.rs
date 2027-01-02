@@ -322,7 +322,30 @@ impl SessionBridge {
     }
 
     /// Runs a single frame of `view` against the retained events and collects outbound commands.
-    pub fn run_view<V: View>(&mut self, view: &mut V, owner_id: NonZeroU64) {
+    ///
+    /// # Safety
+    /// - Every [`retrovert_view_api::ServiceHandle`] held by `view` must have been acquired from
+    ///   a live host service registry bound to `owner_id`, whose vtables remain valid for the
+    ///   duration of this call on the UI thread.
+    /// - Must not be called re-entrantly for the same `view`.
+    pub unsafe fn run_view<V: View>(&mut self, view: &mut V, owner_id: NonZeroU64) {
+        // SAFETY: caller upholds the view/service-handle lifetime and ownership invariants.
+        unsafe { self.run_with_bridge(owner_id, |session| view.update(session)) };
+    }
+
+    /// Notifies `view` that one or more settings changed.
+    ///
+    /// # Safety
+    /// Same safety preconditions as [`Self::run_view`].
+    pub unsafe fn notify_settings_updated<V: View>(&mut self, view: &mut V, owner_id: NonZeroU64) {
+        // SAFETY: caller upholds the view/service-handle lifetime and ownership invariants.
+        unsafe { self.run_with_bridge(owner_id, |session| view.settings_updated(session)) };
+    }
+
+    /// # Safety
+    /// Caller guarantees any service handles borrowed from the yielded [`ViewSession`] belong to
+    /// a live host service registry bound to `owner_id` on the UI thread.
+    unsafe fn run_with_bridge(&mut self, owner_id: NonZeroU64, body: impl FnOnce(&ViewSession<'_>)) {
         self.outbound.clear();
         let mut bridge = ViewBridge {
             latest: &self.latest,
@@ -338,9 +361,9 @@ impl SessionBridge {
             event_at: Some(bridge_event_at),
         };
         // SAFETY: `raw_session` and `bridge` stay live and exclusively accessed on the UI thread
-        // for the duration of `view.update`.
+        // for the duration of `body`.
         let session = unsafe { ViewSession::from_raw(&raw_session, owner_id) };
-        view.update(&session);
+        body(&session);
 
         if bridge.overflow {
             log::warn!(
@@ -542,7 +565,8 @@ mod tests {
         let Some(owner) = NonZeroU64::new(1) else {
             panic!("NonZeroU64::new(1) failed");
         };
-        session.run_view(&mut view, owner);
+        // SAFETY: test view holds no host service handles.
+        unsafe { session.run_view(&mut view, owner) };
         assert!(view.saw_playing);
         assert_eq!(
             session.pending_commands,
@@ -696,7 +720,8 @@ mod tests {
         assert!(session.latest_raw(VizFrame::message().id).is_none());
 
         // With demand, idle/paused demo frame publishes voice traces and peaks.
-        session.run_view(&mut RequestOnly, owner);
+        // SAFETY: test view holds no host service handles.
+        unsafe { session.run_view(&mut RequestOnly, owner) };
         assert!(session.viz_demanded());
         assert!(session.sync_demo_for_demand(&frame, &voices));
         let raw = session
@@ -721,7 +746,8 @@ mod tests {
 
         // Pending demand + stale VizFrame/frame_events are cleared during mount mismatch,
         // while status sync continues to clear old events and publish catalog updates.
-        session.run_view(&mut RequestOnly, owner);
+        // SAFETY: test view holds no host service handles.
+        unsafe { session.run_view(&mut RequestOnly, owner) };
         assert!(session.viz_demanded());
         session.reset_viz_for_mount();
         let catalog_frame = SharedAudioFrame {
@@ -737,7 +763,8 @@ mod tests {
             saw_status_event: false,
             saw_catalog_event: false,
         };
-        session.run_view(&mut probe, owner);
+        // SAFETY: test view holds no host service handles.
+        unsafe { session.run_view(&mut probe, owner) };
         assert!(!probe.saw_status_event);
         assert!(probe.saw_catalog_event);
         assert!(!session.viz_demanded());
@@ -774,7 +801,8 @@ mod tests {
             saw_latest: false,
             saw_event_at: false,
         };
-        session.run_view(&mut v1, owner);
+        // SAFETY: test view holds no host service handles.
+        unsafe { session.run_view(&mut v1, owner) };
         assert!(v1.saw_latest);
         assert!(v1.saw_event_at);
 
@@ -784,7 +812,8 @@ mod tests {
             saw_latest: false,
             saw_event_at: false,
         };
-        session.run_view(&mut v2, owner);
+        // SAFETY: test view holds no host service handles.
+        unsafe { session.run_view(&mut v2, owner) };
         assert!(v2.saw_latest);
         assert!(!v2.saw_event_at);
     }
@@ -812,7 +841,8 @@ mod tests {
 
         let mut session = SessionBridge::new();
         let owner = NonZeroU64::new(1).unwrap_or(NonZeroU64::MIN);
-        session.run_view(&mut SpamView, owner);
+        // SAFETY: test view holds no host service handles.
+        unsafe { session.run_view(&mut SpamView, owner) };
         assert_eq!(session.pending_commands.len(), MAX_VIEW_COMMANDS_PER_FRAME);
 
         session.pending_commands.clear();
@@ -821,12 +851,14 @@ mod tests {
         assert!(session.last_playback.is_some());
         assert!(session.last_catalog.is_some());
 
-        session.run_view(&mut RequestView, owner);
+        // SAFETY: test view holds no host service handles.
+        unsafe { session.run_view(&mut RequestView, owner) };
         assert!(session.last_playback.is_none());
         assert!(session.last_catalog.is_none());
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn request_viz_coalesces_demand_reuses_single_payload_and_releases() {
         use retrovert_present::ScopeTrace;
 
@@ -895,8 +927,11 @@ mod tests {
             saw_peak: None,
             saw_samples: Vec::new(),
         };
-        session.run_view(&mut v1, owner_a);
-        session.run_view(&mut v2, owner_b);
+        // SAFETY: test views hold no host service handles.
+        unsafe {
+            session.run_view(&mut v1, owner_a);
+            session.run_view(&mut v2, owner_b);
+        }
         assert!(session.viz_demanded());
         assert_eq!(session.pending_commands, []);
         assert_eq!(v1.saw_peak, None);
@@ -908,8 +943,11 @@ mod tests {
             .latest_raw(VizFrame::message().id)
             .map(|b| (b.as_ptr(), b.len()));
         assert!(shared_buf.is_some());
-        session.run_view(&mut v1, owner_a);
-        session.run_view(&mut v2, owner_b);
+        // SAFETY: test views hold no host service handles.
+        unsafe {
+            session.run_view(&mut v1, owner_a);
+            session.run_view(&mut v2, owner_b);
+        }
         assert_eq!(v1.saw_peak, Some(0.75));
         assert_eq!(v2.saw_peak, Some(0.75));
         assert_eq!(v1.saw_len, 1);
@@ -932,8 +970,11 @@ mod tests {
         frame.has_viz_snapshot = true;
         v1.want_viz = false;
         v2.want_viz = false;
-        session.run_view(&mut v1, owner_a);
-        session.run_view(&mut v2, owner_b);
+        // SAFETY: test views hold no host service handles.
+        unsafe {
+            session.run_view(&mut v1, owner_a);
+            session.run_view(&mut v2, owner_b);
+        }
         assert!(!session.viz_demanded());
         assert!(!session.sync_for_demand(&frame));
         assert!(session.latest_raw(VizFrame::message().id).is_none());

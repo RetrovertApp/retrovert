@@ -3,6 +3,7 @@
 mod canvas;
 mod core;
 mod lists;
+mod settings;
 mod widgets;
 
 use std::cell::RefCell;
@@ -20,10 +21,13 @@ use retrovert_ui_service::host::{
 use retrovert_ui_service::sys::{UiCanvas, UiCore, UiLists, UiPalette, UiWidgets};
 use retrovert_ui_service::{DARK_PALETTE, ServiceVtable};
 use retrovert_view_api::ffi::RvGetService;
+use retrovert_view_api::{RvSettingsVtable, SETTINGS_SERVICE_NAME};
+use settings_store::SettingsStore;
 
 use self::canvas::CanvasHost;
 use self::core::CoreHost;
 use self::lists::ListsHost;
+use self::settings::SettingsHost;
 use self::widgets::WidgetsHost;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +165,7 @@ struct ServiceAdapters {
     widgets: UiWidgetsAdapter<WidgetsHost, DefaultPolicy>,
     lists: UiListsAdapter<ListsHost, DefaultPolicy>,
     canvas: UiCanvasAdapter<CanvasHost, DefaultPolicy>,
+    settings: SettingsHost,
 }
 
 struct ServiceVtables {
@@ -168,6 +173,7 @@ struct ServiceVtables {
     widgets: UiWidgets,
     lists: UiLists,
     canvas: UiCanvas,
+    settings: RvSettingsVtable,
 }
 
 struct PinnedServices {
@@ -192,6 +198,7 @@ impl Drop for PinnedServices {
 /// destroyed before `HostServices` is dropped.
 pub struct HostServices {
     state: HostHandle,
+    settings_store: Rc<RefCell<SettingsStore>>,
     pinned: NonNull<PinnedServices>,
 }
 
@@ -199,12 +206,19 @@ impl HostServices {
     /// Creates a new set of heap-pinned `flowi`-backed UI service adapters and vtables.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_settings_store(Rc::new(RefCell::new(SettingsStore::with_scopes(&["ext"]))))
+    }
+
+    /// Creates a new host service bundle sharing `settings_store`.
+    #[must_use]
+    pub fn with_settings_store(settings_store: Rc<RefCell<SettingsStore>>) -> Self {
         let state = HostHandle::new();
         let adapters = NonNull::from(Box::leak(Box::new(ServiceAdapters {
             core: UiCoreAdapter::new(CoreHost::new(state.clone()), DefaultPolicy),
             widgets: UiWidgetsAdapter::new(WidgetsHost::new(state.clone()), DefaultPolicy),
             lists: UiListsAdapter::new(ListsHost::new(state.clone()), DefaultPolicy),
             canvas: UiCanvasAdapter::new(CanvasHost::new(state.clone()), DefaultPolicy),
+            settings: SettingsHost::new(Rc::clone(&settings_store)),
         })));
         let ap = adapters.as_ptr();
         // SAFETY: `adapters` is heap-allocated and stays pinned at the same address until
@@ -216,10 +230,21 @@ impl HostServices {
                 widgets: UiWidgetsAdapter::vtable_from_ptr(&raw mut (*ap).widgets),
                 lists: UiListsAdapter::vtable_from_ptr(&raw mut (*ap).lists),
                 canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut (*ap).canvas),
+                settings: SettingsHost::vtable_from_ptr(&raw mut (*ap).settings),
             }
         };
         let pinned = NonNull::from(Box::leak(Box::new(PinnedServices { vtables, adapters })));
-        Self { state, pinned }
+        Self {
+            state,
+            settings_store,
+            pinned,
+        }
+    }
+
+    /// Returns a shared handle to the global [`SettingsStore`] served to plugins.
+    #[must_use]
+    pub fn settings_store(&self) -> Rc<RefCell<SettingsStore>> {
+        Rc::clone(&self.settings_store)
     }
 
     /// Updates active fonts, palette, and content width before running views for a frame.
@@ -304,6 +329,8 @@ unsafe extern "C" fn lookup_service(host: *mut c_void, name: *const c_char) -> *
         std::ptr::from_ref(&pinned.vtables.lists).cast()
     } else if requested == <UiCanvas as ServiceVtable>::SERVICE_NAME {
         std::ptr::from_ref(&pinned.vtables.canvas).cast()
+    } else if requested == SETTINGS_SERVICE_NAME {
+        std::ptr::from_ref(&pinned.vtables.settings).cast()
     } else {
         std::ptr::null()
     }

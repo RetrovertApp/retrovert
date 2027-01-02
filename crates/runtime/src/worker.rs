@@ -6,7 +6,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use retrovert_host::service::TrackMetadata;
+use retrovert_host::ffi::playback::RVSettingsUpdate;
+use retrovert_host::service::{
+    Extension, RegistrationId, SettingId, SettingSchema, SettingsHandle, SettingsUpdate,
+    TrackMetadata, Value,
+};
 use retrovert_host::session::StreamFormat;
 use retrovert_host::visualization::{VisualizationConfig, VizLayout, VizSnapshot};
 use retrovert_player::{BackendError, PlaybackBackend, PlaybackStatus, PlayerBackend};
@@ -136,10 +140,32 @@ pub struct RuntimeStatus {
     pub history: Vec<Event>,
 }
 
+/// Snapshot of one playback plugin's registered settings module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSettingsModule {
+    /// Registration identifier reported by the plugin (for example `"libopenmpt"`).
+    pub reg_id: String,
+    /// Declared setting rows and their current global values.
+    pub schemas: Vec<SettingSchema>,
+}
+
+/// One setting value update directed to a playback plugin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSettingWrite {
+    /// Normalized extension selector (empty for global scope).
+    pub ext: String,
+    /// Setting identifier within the plugin registration.
+    pub id: String,
+    /// New typed value.
+    pub value: Value,
+}
+
 /// Callbacks invoked on the audio worker thread as runtime state changes.
 pub trait RuntimeObserver: Send + 'static {
     /// Called once after backend and catalog initialization completes.
     fn on_initialized(&mut self, _info: InitInfo) {}
+    /// Called when playback plugin settings schemas are registered or updated after a swap.
+    fn on_plugin_settings_registered(&mut self, _modules: &[PluginSettingsModule]) {}
     /// Called when a track mounts successfully.
     fn on_mounted(&mut self, _track: MountedTrack) {}
     /// Called when mounting a track fails.
@@ -175,6 +201,10 @@ enum WorkerCmd {
     CheckUpdates,
     RequestStatus,
     SetCaptureEnabled(bool),
+    SetPluginSettings {
+        reg_id: String,
+        values: Vec<PluginSettingWrite>,
+    },
     Quit,
 }
 
@@ -270,6 +300,15 @@ impl AudioRuntime {
     /// `position_ms` observer updates active (no-op if `capture_interval` is `None`).
     pub fn set_capture_enabled(&self, enabled: bool) {
         let _ = self.cmd_tx.send(WorkerCmd::SetCaptureEnabled(enabled));
+    }
+
+    /// Applies one or more settings updates for playback plugin `reg_id` and
+    /// notifies the active session once if any value changed.
+    pub fn set_plugin_settings(&self, reg_id: String, values: Vec<PluginSettingWrite>) {
+        if values.is_empty() {
+            return;
+        }
+        let _ = self.cmd_tx.send(WorkerCmd::SetPluginSettings { reg_id, values });
     }
 
     /// Returns `true` while the background audio worker thread is still alive.
@@ -506,7 +545,16 @@ fn worker_loop(
         catalog_error,
         audio_device_error,
     });
+    let initial_settings = snapshot_plugin_settings(&backend.settings());
+    if !initial_settings.is_empty() {
+        observer.on_plugin_settings_registered(&initial_settings);
+    }
 
+    let mut last_catalog_gen = catalog
+        .as_ref()
+        .and_then(PluginCatalog::active_generation)
+        .map(str::to_owned);
+    let mut active_track: Option<(u64, PathBuf, u16)> = None;
     let mut viz = VizCaptureState::new(config.capture_interval);
     let mut draining_finish = false;
     let mut pacer = Pacer::new();
@@ -549,18 +597,19 @@ fn worker_loop(
                     path,
                     subsong,
                 } => {
-                    draining_finish = false;
-                    clear_ring(&mut ring);
-                    pacer.reset();
-                    mount_track(
+                    active_track = open_track(
                         &mut backend,
                         catalog.as_mut(),
+                        &mut last_catalog_gen,
                         &mut observer,
+                        &mut ring,
+                        &mut pacer,
+                        &mut draining_finish,
+                        &mut viz,
                         req_id,
-                        &path,
+                        path,
                         subsong,
                     );
-                    viz.reset();
                 }
                 WorkerCmd::TogglePause => {
                     if let Some(playing) = backend.toggle_pause() {
@@ -574,6 +623,7 @@ fn worker_loop(
                 }
                 WorkerCmd::Stop => {
                     draining_finish = false;
+                    active_track = None;
                     backend.close();
                     viz.reset();
                     clear_ring(&mut ring);
@@ -606,6 +656,46 @@ fn worker_loop(
                 WorkerCmd::SetCaptureEnabled(enabled) => {
                     viz.set_enabled(enabled);
                 }
+                WorkerCmd::SetPluginSettings { reg_id, values } => {
+                    if apply_plugin_settings(&mut backend, &reg_id, values)
+                        == RVSettingsUpdate::RequireRestart
+                        && let Some((req_id, path, subsong)) = active_track.take()
+                    {
+                        let was_paused = backend.status() == PlaybackStatus::Paused;
+                        let resume_ms = backend.position_ms();
+                        active_track = open_track(
+                            &mut backend,
+                            catalog.as_mut(),
+                            &mut last_catalog_gen,
+                            &mut observer,
+                            &mut ring,
+                            &mut pacer,
+                            &mut draining_finish,
+                            &mut viz,
+                            req_id,
+                            path,
+                            subsong,
+                        );
+                        if active_track.is_some() {
+                            if let Some(ms) = resume_ms
+                                && ms > 0
+                            {
+                                apply_seek(
+                                    ms,
+                                    &mut backend,
+                                    &mut ring,
+                                    &mut draining_finish,
+                                    &mut pacer,
+                                    &mut observer,
+                                );
+                            }
+                            if was_paused {
+                                let _ = backend.toggle_pause();
+                                observer.on_pause_changed(false);
+                            }
+                        }
+                    }
+                }
                 WorkerCmd::Quit => {
                     backend.close();
                     clear_ring(&mut ring);
@@ -632,6 +722,12 @@ fn worker_loop(
 
         if let Some(cat) = catalog.as_mut() {
             cat.tick(&mut backend);
+            sync_plugin_settings_if_gen_changed(
+                &backend,
+                Some(cat),
+                &mut last_catalog_gen,
+                &mut observer,
+            );
             if last_catalog_sync.elapsed() >= config.catalog_poll_interval {
                 last_catalog_sync = Instant::now();
                 observer.on_catalog_updated(&snapshot_catalog(cat));
@@ -664,6 +760,7 @@ fn worker_loop(
                 }
                 Err(err) => {
                     clear_ring(&mut ring);
+                    active_track = None;
                     backend.close();
                     viz.reset();
                     observer.on_decode_error(&err);
@@ -671,6 +768,7 @@ fn worker_loop(
             }
 
             if backend.status() == PlaybackStatus::Finished {
+                active_track = None;
                 backend.close();
                 viz.reset();
                 let has_buffered = ring.as_ref().is_some_and(|p| !p.is_empty());
@@ -765,6 +863,84 @@ fn allocate_viz_snapshot(layout: Option<&Arc<VizLayout>>) -> Option<VizSnapshot>
     })
 }
 
+fn snapshot_plugin_settings(settings: &SettingsHandle) -> Vec<PluginSettingsModule> {
+    settings
+        .reg_ids()
+        .into_iter()
+        .filter_map(|reg_id| {
+            let schemas = settings.schemas(&reg_id);
+            (!schemas.is_empty()).then_some(PluginSettingsModule { reg_id, schemas })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_track(
+    backend: &mut PlayerBackend,
+    mut catalog: Option<&mut PluginCatalog>,
+    last_catalog_gen: &mut Option<String>,
+    observer: &mut impl RuntimeObserver,
+    ring: &mut Option<AudioRingProducer>,
+    pacer: &mut Pacer,
+    draining_finish: &mut bool,
+    viz: &mut VizCaptureState,
+    req_id: u64,
+    path: PathBuf,
+    subsong: u16,
+) -> Option<(u64, PathBuf, u16)> {
+    *draining_finish = false;
+    clear_ring(ring);
+    pacer.reset();
+    let mounted = mount_track(backend, catalog.as_deref_mut(), observer, req_id, &path, subsong);
+    sync_plugin_settings_if_gen_changed(backend, catalog.as_deref(), last_catalog_gen, observer);
+    viz.reset();
+    mounted.then_some((req_id, path, subsong))
+}
+
+fn sync_plugin_settings_if_gen_changed(
+    backend: &PlayerBackend,
+    catalog: Option<&PluginCatalog>,
+    last_catalog_gen: &mut Option<String>,
+    observer: &mut impl RuntimeObserver,
+) {
+    let current = catalog.and_then(PluginCatalog::active_generation);
+    if current == last_catalog_gen.as_deref() {
+        return;
+    }
+    *last_catalog_gen = current.map(str::to_owned);
+    let modules = snapshot_plugin_settings(&backend.settings());
+    // Publish even empty snapshots so the UI can prune removed playback plugins.
+    observer.on_plugin_settings_registered(&modules);
+}
+
+fn apply_plugin_settings(
+    backend: &mut PlayerBackend,
+    reg_id: &str,
+    values: Vec<PluginSettingWrite>,
+) -> RVSettingsUpdate {
+    let handle = backend.settings();
+    let mut changed = false;
+    for write in values {
+        match handle.set_value(
+            RegistrationId::new(reg_id),
+            Extension::new(&write.ext),
+            SettingId::new(&write.id),
+            write.value,
+        ) {
+            Ok(SettingsUpdate::Default) => {}
+            Ok(SettingsUpdate::RequireRestart) => changed = true,
+            Err(err) => {
+                log::warn!("runtime: failed to set plugin setting {reg_id}.{}: {err}", write.id);
+            }
+        }
+    }
+    if changed {
+        backend.notify_settings_updated()
+    } else {
+        RVSettingsUpdate::Default
+    }
+}
+
 fn mount_track(
     backend: &mut PlayerBackend,
     catalog: Option<&mut PluginCatalog>,
@@ -772,7 +948,7 @@ fn mount_track(
     req_id: u64,
     path: &Path,
     subsong: u16,
-) {
+) -> bool {
     let (mount_result, active_generation) = if let Some(cat) = catalog {
         let res = cat.mount(backend, path, subsong);
         observer.on_catalog_updated(&snapshot_catalog(cat));
@@ -783,7 +959,7 @@ fn mount_track(
 
     if let Err(err) = mount_result {
         observer.on_mount_error(req_id, path, &err);
-        return;
+        return false;
     }
 
     let metadata = backend.probe_metadata(path).ok().flatten();
@@ -801,6 +977,7 @@ fn mount_track(
         layout,
         active_generation,
     });
+    true
 }
 
 /// Renders enough frames from `backend` to keep `ring` filled up to
@@ -1150,5 +1327,109 @@ mod tests {
 
         state.reset();
         assert!(state.snapshot.is_none() && !state.alloc_attempted && !state.capture_failed);
+    }
+
+    #[test]
+    fn plugin_settings_bridge_snapshots_applies_and_publishes_empty_on_gen_change() {
+        use retrovert_host::service::Setting;
+        struct RecordingObserver(Vec<Vec<PluginSettingsModule>>);
+        impl RuntimeObserver for RecordingObserver {
+            fn on_plugin_settings_registered(&mut self, modules: &[PluginSettingsModule]) {
+                self.0.push(modules.to_vec());
+            }
+        }
+
+        let mut backend = PlayerBackend::new(
+            &[],
+            VisualizationConfig::default(),
+            StreamFormat {
+                sample_rate: SAMPLE_RATE,
+                channels: u32::from(CHANNELS),
+            },
+            MAX_FRAMES,
+        );
+        let handle = backend.settings();
+        assert_eq!(
+            handle.register(
+                "libopenmpt",
+                vec![
+                    SettingSchema {
+                        id: "StereoSeparation".to_owned(),
+                        name: "Stereo Separation".to_owned(),
+                        desc: String::new(),
+                        setting: Setting::Int {
+                            value: 100,
+                            start_range: 0,
+                            end_range: 200,
+                        },
+                    },
+                    SettingSchema {
+                        id: "AmigaModResampling".to_owned(),
+                        name: "Amiga Resampling".to_owned(),
+                        desc: String::new(),
+                        setting: Setting::Bool { value: false },
+                    },
+                ],
+            ),
+            Ok(())
+        );
+
+        let snap = snapshot_plugin_settings(&handle);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].reg_id, "libopenmpt");
+        assert_eq!(snap[0].schemas.len(), 2);
+
+        let writes = vec![
+            PluginSettingWrite {
+                ext: String::new(),
+                id: "StereoSeparation".to_owned(),
+                value: Value::Int(160),
+            },
+            PluginSettingWrite {
+                ext: String::new(),
+                id: "AmigaModResampling".to_owned(),
+                value: Value::Bool(true),
+            },
+        ];
+        assert_eq!(
+            apply_plugin_settings(&mut backend, "libopenmpt", writes),
+            RVSettingsUpdate::Default
+        );
+        assert_eq!(
+            handle.value(
+                RegistrationId::new("libopenmpt"),
+                Extension::global(),
+                SettingId::new("StereoSeparation"),
+            ),
+            Ok(Value::Int(160))
+        );
+        assert_eq!(
+            handle.value(
+                RegistrationId::new("libopenmpt"),
+                Extension::global(),
+                SettingId::new("AmigaModResampling"),
+            ),
+            Ok(Value::Bool(true))
+        );
+
+        // No-op when generation matches; publishes even when empty when generation changes.
+        let mut obs = RecordingObserver(Vec::new());
+        let mut last_gen = None;
+        sync_plugin_settings_if_gen_changed(&backend, None, &mut last_gen, &mut obs);
+        assert_eq!(obs.0.len(), 0);
+
+        let empty_backend = PlayerBackend::new(
+            &[],
+            VisualizationConfig::default(),
+            StreamFormat {
+                sample_rate: SAMPLE_RATE,
+                channels: u32::from(CHANNELS),
+            },
+            MAX_FRAMES,
+        );
+        let mut prev_gen = Some("old".to_owned());
+        sync_plugin_settings_if_gen_changed(&empty_backend, None, &mut prev_gen, &mut obs);
+        assert_eq!(obs.0, vec![Vec::<PluginSettingsModule>::new()]);
+        assert!(prev_gen.is_none());
     }
 }

@@ -11,6 +11,7 @@ members = [
     "crates/playlist",
     "crates/publish",
     "crates/runtime",
+    "crates/settings",
     "crates/tuf",
     "crates/ui",
     "crates/ui-service",
@@ -25,7 +26,7 @@ repository = "https://github.com/RetrovertApp/retrovert"
 msg = { path = "../../msg/crates/msg" }
 msgc = { path = "../../msg/crates/msgc" }
 playlist-engine = { path = "crates/playlist" }
-retrovert-host = { git = "https://github.com/RetrovertApp/retrovert_api.git", rev = "36e0f66fa61e83d0532e1cce1c34b37c9a111a5b" }
+retrovert-host = { git = "https://github.com/RetrovertApp/retrovert_api.git", rev = "66fa872b5d55f26e0e9f7cf7a8a6b2011f55237c" }
 retrovert-library = { path = "crates/library" }
 retrovert-messages = { path = "crates/messages" }
 retrovert-player = { path = "crates/player" }
@@ -36,6 +37,7 @@ retrovert-tuf = { path = "crates/tuf", version = "0.1.0" }
 retrovert-ui-service = { path = "crates/ui-service" }
 retrovert-updater = { path = "crates/updater" }
 retrovert-view-api = { path = "crates/api" }
+settings-store = { path = "crates/settings" }
 
 clap = { version = "4.6", features = ["derive"] }
 cpal = "0.15"

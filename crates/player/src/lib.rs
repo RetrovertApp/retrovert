@@ -7,8 +7,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use retrovert_host::ffi::playback::RVSettingsUpdate;
 use retrovert_host::loader::{load_plugins, PluginError, PluginKind, PluginSet};
-use retrovert_host::service::{ServiceHost, TrackMetadata};
+use retrovert_host::service::{
+    LogCrate, MemorySettingsStore, ServiceHost, SettingsHandle, SettingsStore, StdFsIo,
+    StoredValue, TrackMetadata,
+};
 use retrovert_host::session::{
     OwnedPlaybackRuntime, OwnedPreparedSession, OwnedSessionError, SessionError, StreamFormat,
 };
@@ -134,15 +138,50 @@ struct Session {
     output_frame: u64,
 }
 
+/// Process-local [`SettingsStore`] shared across `swap_plugins` rebuilds so
+/// plugin setting overrides survive catalog updates.
+#[derive(Clone, Default)]
+struct SharedSettingsStore(Arc<MemorySettingsStore>);
+
+impl SettingsStore for SharedSettingsStore {
+    fn load(&self, reg_id: &str) -> Vec<StoredValue> {
+        self.0.load(reg_id)
+    }
+
+    fn save(&self, reg_id: &str, values: &[StoredValue]) {
+        self.0.save(reg_id, values);
+    }
+}
+
+fn build_runtime(plugins: PluginSet, store: SharedSettingsStore) -> (OwnedPlaybackRuntime, SettingsHandle) {
+    let host = ServiceHost::new(Box::new(StdFsIo), Arc::new(LogCrate), Box::new(store));
+    let settings = host.settings();
+    let runtime = OwnedPlaybackRuntime::new(plugins, host);
+    (runtime, settings)
+}
+
 /// Decoder catalog and optional prepared session owned by one host thread.
-#[derive(Debug)]
 pub struct PlayerBackend {
     runtime: OwnedPlaybackRuntime,
+    settings_store: SharedSettingsStore,
+    settings: SettingsHandle,
     extensions: std::collections::HashSet<String>,
     visualization: VisualizationConfig,
     target: StreamFormat,
     max_frames: u32,
     session: Option<Session>,
+}
+
+impl std::fmt::Debug for PlayerBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlayerBackend")
+            .field("runtime", &self.runtime)
+            .field("extensions", &self.extensions)
+            .field("target", &self.target)
+            .field("max_frames", &self.max_frames)
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PlayerBackend {
@@ -159,9 +198,12 @@ impl PlayerBackend {
             log::error!("player: {error}");
         }
         let extensions = extensions::supported_extensions(&report.plugins);
-        let runtime = OwnedPlaybackRuntime::new(report.plugins, ServiceHost::default());
+        let settings_store = SharedSettingsStore::default();
+        let (runtime, settings) = build_runtime(report.plugins, settings_store.clone());
         Self {
             runtime,
+            settings_store,
+            settings,
             extensions,
             visualization,
             target,
@@ -170,21 +212,44 @@ impl PlayerBackend {
         }
     }
 
+    /// Returns a cloneable handle to the loaded plugins' settings registry.
+    #[must_use]
+    pub fn settings(&self) -> SettingsHandle {
+        self.settings.clone()
+    }
+
+    /// Notifies the active decoder session that settings changed.
+    ///
+    /// Always invokes the active plugin's `settings_updated` callback when a
+    /// session is mounted, because a plugin's display `name` is not guaranteed
+    /// to equal its settings registration id. Returns [`RVSettingsUpdate::Default`]
+    /// when idle.
+    pub fn notify_settings_updated(&mut self) -> RVSettingsUpdate {
+        let Some(session) = self.session.as_mut() else {
+            return RVSettingsUpdate::Default;
+        };
+        session.player.settings_updated()
+    }
+
     /// Replaces the decoder set and the extension index together.
     ///
     /// The current session and the old decoder set are fully dropped before
     /// anything from `plugin_paths` loads, so at most one set is ever
     /// resident. A rejected path rolls nothing back — the old set is already
     /// gone — so the caller judges the report and swaps back to the previous
-    /// set's paths if it refuses the new one.
+    /// set's paths if it refuses the new one. Settings values registered on the
+    /// old set are flushed and carried forward into the replacement set.
     pub fn swap_plugins(&mut self, plugin_paths: &[PathBuf]) -> SwapReport {
         self.session = None;
+        self.settings.flush();
         self.extensions = std::collections::HashSet::new();
         self.runtime = OwnedPlaybackRuntime::new(PluginSet::default(), ServiceHost::default());
         let report = load_plugins(plugin_paths);
         let loaded = report.plugins.of_kind(PluginKind::Playback).count();
         self.extensions = extensions::supported_extensions(&report.plugins);
-        self.runtime = OwnedPlaybackRuntime::new(report.plugins, ServiceHost::default());
+        let (runtime, settings) = build_runtime(report.plugins, self.settings_store.clone());
+        self.runtime = runtime;
+        self.settings = settings;
         SwapReport {
             loaded,
             errors: report.errors,
@@ -258,6 +323,10 @@ impl PlaybackBackend for PlayerBackend {
             self.max_frames,
             Some(self.visualization),
         )?;
+        // Plugins such as libopenmpt only read settings inside `settings_updated`,
+        // not during `open`. Invoking it before the first `read` applies both
+        // format overrides and module ctl parameters cleanly.
+        let _ = player.settings_updated();
         player.set_scope_enabled(true);
         self.session = Some(Session {
             player,
@@ -445,13 +514,9 @@ mod tests {
         assert!(captured.is_ok(), "{captured:?}");
     }
 
-    #[test]
-    #[ignore = "requires the CMake-built OpenMPT playback plugin"]
-    fn openmpt_decoder_drives_a_prepared_session() {
-        let (build_dir, _) = environment();
-        let media_path = build_dir.join("test_data/generated_player_engine.mod");
+    fn synthetic_mod(title: &[u8; 16]) -> Vec<u8> {
         let mut module = vec![0_u8; 1_084 + 1_024 + 4];
-        module[..16].copy_from_slice(b"Replay PT oracle");
+        module[..16].copy_from_slice(title);
         module[42..44].copy_from_slice(&2_u16.to_be_bytes());
         module[45] = 64;
         module[48..50].copy_from_slice(&1_u16.to_be_bytes());
@@ -459,6 +524,15 @@ mod tests {
         module[1_080..1_084].copy_from_slice(b"M.K.");
         module[1_084..1_088].copy_from_slice(&[1, 172, 16, 0]);
         module[2_108..].copy_from_slice(&[0, 127, 0, 129]);
+        module
+    }
+
+    #[test]
+    #[ignore = "requires the CMake-built OpenMPT playback plugin"]
+    fn openmpt_decoder_drives_a_prepared_session() {
+        let (build_dir, _) = environment();
+        let media_path = build_dir.join("test_data/generated_player_engine.mod");
+        let module = synthetic_mod(b"Replay PT oracle");
         let created = std::fs::create_dir_all(media_path.parent().unwrap_or(Path::new(".")));
         assert!(created.is_ok(), "{created:?}");
         let written = std::fs::write(&media_path, module);
@@ -591,5 +665,128 @@ mod tests {
             media_extension_for(&extensions, Path::new("/music/.hidden")),
             ""
         );
+    }
+
+    #[test]
+    fn shared_settings_store_persists_values_across_swap_plugins() {
+        use retrovert_host::service::{
+            Extension, RegistrationId, Setting, SettingId, SettingSchema, SettingsUpdate, Value,
+        };
+
+        let mut backend = PlayerBackend::new(
+            &[],
+            VisualizationConfig::default(),
+            StreamFormat {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            4_096,
+        );
+        let schema = SettingSchema {
+            id: "StereoSeparation".to_owned(),
+            name: "Stereo Separation".to_owned(),
+            desc: "Width".to_owned(),
+            setting: Setting::Int {
+                value: 100,
+                start_range: 0,
+                end_range: 200,
+            },
+        };
+        assert_eq!(
+            backend.settings().register("libopenmpt", vec![schema.clone()]),
+            Ok(())
+        );
+        assert_eq!(
+            backend.settings().set_value(
+                RegistrationId::new("libopenmpt"),
+                Extension::global(),
+                SettingId::new("StereoSeparation"),
+                Value::Int(140),
+            ),
+            Ok(SettingsUpdate::RequireRestart)
+        );
+
+        let _ = backend.swap_plugins(&[]);
+        assert_eq!(backend.settings().register("libopenmpt", vec![schema]), Ok(()));
+        assert_eq!(
+            backend.settings().value(
+                RegistrationId::new("libopenmpt"),
+                Extension::global(),
+                SettingId::new("StereoSeparation"),
+            ),
+            Ok(Value::Int(140))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires OPENMPT_PLUGIN pointing to a built openmpt_playback.so"]
+    fn openmpt_registers_expected_settings_and_accepts_updates() {
+        use retrovert_host::service::{Extension, RegistrationId, SettingId, Value};
+
+        let Some(plugin_path) = std::env::var_os("OPENMPT_PLUGIN").map(PathBuf::from) else {
+            panic!("OPENMPT_PLUGIN must point to a built openmpt_playback.so");
+        };
+        assert!(plugin_path.is_file(), "{}", plugin_path.display());
+
+        let media_path = std::env::temp_dir().join("retrovert_openmpt_settings_test.mod");
+        let module = synthetic_mod(b"Retrovert test  ");
+        assert!(std::fs::write(&media_path, module).is_ok());
+
+        let mut backend = backend(plugin_path);
+        let settings = backend.settings();
+        assert_eq!(settings.reg_ids(), vec!["libopenmpt".to_owned()]);
+        let schemas = settings.schemas("libopenmpt");
+        let ids: Vec<&str> = schemas.iter().map(|s| s.id.as_str()).collect();
+        for expected in [
+            "SampleRate",
+            "Channels",
+            "MasterGain",
+            "StereoSeparation",
+            "VolumeRamping",
+            "InterpolationFilter",
+            "TempoFactor",
+            "PitchFactor",
+            "AmigaModResampling",
+            "AmigaModResamplerFilter",
+        ] {
+            assert!(ids.contains(&expected), "missing setting {expected} in {ids:?}");
+        }
+
+        // Mount (exercises settings_updated with defaults before first read), render,
+        // apply a live setting, render again, then verify format change requests restart.
+        let mounted = backend.mount(&media_path, 0);
+        assert!(mounted.is_ok(), "{mounted:?}");
+        let rendered = backend.render(1_024);
+        assert!(rendered.is_ok_and(|samples| !samples.is_empty()));
+
+        assert!(settings
+            .set_value(
+                RegistrationId::new("libopenmpt"),
+                Extension::global(),
+                SettingId::new("StereoSeparation"),
+                Value::Int(150),
+            )
+            .is_ok());
+        assert_eq!(backend.notify_settings_updated(), RVSettingsUpdate::Default);
+        let rendered = backend.render(1_024);
+        assert!(rendered.is_ok_and(|samples| !samples.is_empty()));
+
+        assert!(settings
+            .set_value(
+                RegistrationId::new("libopenmpt"),
+                Extension::global(),
+                SettingId::new("SampleRate"),
+                Value::Int(44_100),
+            )
+            .is_ok());
+        assert_eq!(
+            backend.notify_settings_updated(),
+            RVSettingsUpdate::RequireRestart
+        );
+        // Existing live stream must keep rendering without FormatChanged until restarted.
+        let rendered = backend.render(1_024);
+        assert!(rendered.is_ok_and(|samples| !samples.is_empty()));
+
+        let _ = std::fs::remove_file(&media_path);
     }
 }

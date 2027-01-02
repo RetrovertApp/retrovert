@@ -44,10 +44,19 @@ pub unsafe trait Service: Sized {
     /// Wraps a validated raw vtable reference in the safe facade for `'a`.
     ///
     /// # Safety
-    /// - Must be called on the UI thread during an active view update/session scope.
+    /// - Must be called on the UI thread during an active view update/session scope
+    ///   (or during view creation when `Self` also implements [`CreateService`]).
     /// - `raw` must point to a valid, initialized, host-populated `Self::Raw` vtable valid for `'a`.
     unsafe fn from_raw(raw: &Self::Raw) -> Self::Facade<'_>;
 }
+
+/// Marker trait for host services whose facade is sound to borrow during view creation
+/// (outside an active frame/session update).
+///
+/// # Safety
+/// Calling `Self::from_raw` and using the returned facade during `RvViewCreateFn` on the UI
+/// thread (before any frame is open) must be sound.
+pub unsafe trait CreateService: Service {}
 
 /// Typed handle to a host service acquired during view creation.
 pub struct ServiceHandle<S: Service> {
@@ -111,7 +120,7 @@ impl Services<'_> {
     /// # Safety
     /// Same requirements as [`Services::new`], bound to the view instance identified by `owner_id`.
     #[must_use]
-    pub(crate) unsafe fn for_view(
+    pub unsafe fn with_owner(
         get_service: Option<RvGetService>,
         host: *mut c_void,
         owner_id: NonZeroU64,
@@ -133,6 +142,33 @@ impl Services<'_> {
             owner_id: self.owner_id,
             _marker: PhantomData,
         })
+    }
+
+    /// Borrows a creation-safe host service facade during view creation (for example
+    /// [`crate::SettingsService`] to register declarative settings and read initial values).
+    ///
+    /// Re-resolves the live service pointer from `self` and verifies it matches `handle`
+    /// so a stale handle from a different or destroyed host can never be dereferenced.
+    ///
+    /// # Panics
+    /// Panics if `handle` does not match the live service in `self` or belongs to a
+    /// different view instance.
+    #[must_use]
+    pub fn borrow<'s, S: CreateService>(&'s self, handle: &ServiceHandle<S>) -> S::Facade<'s> {
+        assert_eq!(
+            handle.owner_id(),
+            self.owner_id,
+            "ServiceHandle borrowed by a different view instance"
+        );
+        let Some(live_ptr) = self
+            .get_ptr::<S::Raw>(S::SERVICE_NAME)
+            .filter(|ptr| *ptr == handle.raw())
+        else {
+            panic!("ServiceHandle does not match the active host service registry");
+        };
+        // SAFETY: `S: CreateService` guarantees creation-time use is sound, and `live_ptr`
+        // was just resolved from `self` on the UI thread.
+        unsafe { S::from_raw(live_ptr.as_ref()) }
     }
 
     /// Looks up a raw opaque service pointer by name.

@@ -6,6 +6,7 @@ pub mod ffi;
 mod generation;
 mod plugin;
 mod service;
+pub mod settings;
 
 use std::marker::PhantomData;
 use std::ptr;
@@ -18,9 +19,15 @@ pub use generation::{GenerationAllocator, RetireQueue};
 pub use msg::MessageMeta;
 pub use plugin::{
     Registrar, ViewPlugin, ViewSession, create_view_instance, read_static_cstr, view_destroy,
-    view_flags, view_update,
+    view_flags, view_settings_updated, view_update,
 };
-pub use service::{Service, ServiceHandle, Services};
+pub use service::{CreateService, Service, ServiceHandle, Services};
+pub use settings::{
+    RV_SETTING_BOOL, RV_SETTING_FLOAT, RV_SETTING_INT, RV_SETTING_INT_CHOICE,
+    RV_SETTING_STR_CHOICE, RV_SETTING_STRING, RV_SETTING_VEC2, RV_SETTING_VEC3,
+    RvSettingEntry, RvSettingIntChoice, RvSettingResult, RvSettingStrChoice, RvSettingsVtable,
+    SETTINGS_SERVICE_NAME, SettingDesc, SettingsFacade, SettingsService,
+};
 
 /// Contiguous batch of serialized schema-defined messages.
 #[derive(Default)]
@@ -178,6 +185,9 @@ pub fn cast<M: Message>(id: u64, bytes: &[u8]) -> Option<M::View<'_>> {
 pub trait View: 'static {
     /// Renders one frame and exchanges commands/events through `session`.
     fn update(&mut self, session: &ViewSession<'_>);
+
+    /// Called by the host when one or more settings changed.
+    fn settings_updated(&mut self, _session: &ViewSession<'_>) {}
 }
 
 #[cfg(test)]
@@ -358,33 +368,35 @@ mod tests {
         assert_eq!(cast::<TestMsg>(0x9999, &[9, 8]), None);
     }
 
+    struct DummyService;
+    // SAFETY: copies an aligned `u64` value; valid during creation and update.
+    unsafe impl Service for DummyService {
+        type Raw = u64;
+        type Facade<'a> = u64;
+        const SERVICE_NAME: &'static CStr = c"test.dummy.v1";
+        unsafe fn from_raw(raw: &Self::Raw) -> Self::Facade<'_> {
+            *raw
+        }
+    }
+    // SAFETY: `DummyService` does not depend on an active UI frame.
+    unsafe impl CreateService for DummyService {}
+
+    unsafe extern "C" fn dummy_get(
+        host: *mut std::ffi::c_void,
+        _name: *const std::ffi::c_char,
+    ) -> *const std::ffi::c_void {
+        host.cast_const()
+    }
+
     #[test]
     #[should_panic(expected = "different view instance")]
     fn view_session_rejects_foreign_service_handle() {
-        struct DummyService;
-        // SAFETY: `DummyService::from_raw` copies a `u64` value and is valid for any aligned `u64`.
-        unsafe impl Service for DummyService {
-            type Raw = u64;
-            type Facade<'a> = u64;
-            const SERVICE_NAME: &'static CStr = c"test.dummy.v1";
-            unsafe fn from_raw(raw: &Self::Raw) -> Self::Facade<'_> {
-                *raw
-            }
-        }
-
-        unsafe extern "C" fn dummy_get(
-            host: *mut std::ffi::c_void,
-            _name: *const std::ffi::c_char,
-        ) -> *const std::ffi::c_void {
-            host.cast_const()
-        }
-
         let dummy_vtable: u64 = 0;
         let owner_a = NonZeroU64::new(10).unwrap_or(NonZeroU64::MIN);
         let owner_b = NonZeroU64::new(20).unwrap_or(NonZeroU64::MIN);
         // SAFETY: `dummy_vtable` lives for this test and `dummy_get` returns its aligned address.
         let services = unsafe {
-            Services::for_view(
+            Services::with_owner(
                 Some(dummy_get),
                 (&raw const dummy_vtable).cast_mut().cast(),
                 owner_a,
@@ -402,5 +414,139 @@ mod tests {
         // SAFETY: empty session lives for this call.
         let session = unsafe { ViewSession::from_raw(&raw_session, owner_b) };
         let _ = session.service(&handle);
+    }
+
+    #[test]
+    fn view_settings_updated_handles_null_and_panic() {
+        struct PanicView;
+        impl View for PanicView {
+            fn update(&mut self, _: &ViewSession<'_>) {}
+            fn settings_updated(&mut self, _: &ViewSession<'_>) {
+                panic!("boom");
+            }
+        }
+
+        let raw_session = RvSession {
+            ctx: ptr::null_mut(),
+            latest: None,
+            send: None,
+            event_at: None,
+        };
+        // SAFETY: exercised with null and live instance pointers on the current thread.
+        unsafe {
+            assert_eq!(
+                view_settings_updated::<PanicView>(ptr::null_mut(), &raw const raw_session),
+                -1
+            );
+            let inst = create_view_instance(None, ptr::null_mut(), |_| Some(PanicView));
+            assert!(!inst.is_null());
+            assert_eq!(view_settings_updated::<PanicView>(inst, ptr::null()), -1);
+            assert_eq!(
+                view_settings_updated::<PanicView>(inst, &raw const raw_session),
+                -1
+            );
+            view_destroy::<PanicView>(inst);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "different view instance")]
+    fn services_borrow_rejects_foreign_owner() {
+        let vtable: u64 = 7;
+        let owner_a = NonZeroU64::new(11).unwrap_or(NonZeroU64::MIN);
+        let owner_b = NonZeroU64::new(22).unwrap_or(NonZeroU64::MIN);
+        // SAFETY: `vtable` lives for this test.
+        let services_a = unsafe {
+            Services::with_owner(
+                Some(dummy_get),
+                (&raw const vtable).cast_mut().cast(),
+                owner_a,
+            )
+        };
+        let Some(handle) = services_a.get::<DummyService>() else {
+            panic!("failed to acquire DummyService handle");
+        };
+        // SAFETY: `vtable` lives for this test.
+        let services_b = unsafe {
+            Services::with_owner(
+                Some(dummy_get),
+                (&raw const vtable).cast_mut().cast(),
+                owner_b,
+            )
+        };
+        let _ = services_b.borrow(&handle);
+    }
+
+    #[test]
+    fn settings_abi_layout_sanity() {
+        use std::mem::{align_of, offset_of, size_of};
+        let ptr_sz = size_of::<*const std::ffi::c_char>();
+        for (actual, expected) in [
+            (offset_of!(RvSettingIntChoice, name), 0),
+            (offset_of!(RvSettingIntChoice, value), ptr_sz),
+            (size_of::<RvSettingIntChoice>(), ptr_sz * 2),
+            (offset_of!(RvSettingStrChoice, name), 0),
+            (offset_of!(RvSettingStrChoice, value), ptr_sz),
+            (size_of::<RvSettingStrChoice>(), ptr_sz * 2),
+        ] {
+            assert_eq!(actual, expected);
+        }
+
+        let tail = ptr_sz * 4 + 56;
+        for (actual, expected) in [
+            (offset_of!(RvSettingEntry, id), 0),
+            (offset_of!(RvSettingEntry, name), ptr_sz),
+            (offset_of!(RvSettingEntry, desc), ptr_sz * 2),
+            (offset_of!(RvSettingEntry, group), ptr_sz * 3),
+            (offset_of!(RvSettingEntry, kind), ptr_sz * 4),
+            (offset_of!(RvSettingEntry, has_range), ptr_sz * 4 + 4),
+            (offset_of!(RvSettingEntry, bool_default), ptr_sz * 4 + 5),
+            (offset_of!(RvSettingEntry, reserved), ptr_sz * 4 + 6),
+            (offset_of!(RvSettingEntry, int_default), ptr_sz * 4 + 8),
+            (offset_of!(RvSettingEntry, int_min), ptr_sz * 4 + 12),
+            (offset_of!(RvSettingEntry, int_max), ptr_sz * 4 + 16),
+            (offset_of!(RvSettingEntry, float_default), ptr_sz * 4 + 20),
+            (offset_of!(RvSettingEntry, float_min), ptr_sz * 4 + 32),
+            (offset_of!(RvSettingEntry, float_max), ptr_sz * 4 + 44),
+            (offset_of!(RvSettingEntry, str_default), tail),
+            (offset_of!(RvSettingEntry, int_choices), tail + ptr_sz),
+            (
+                offset_of!(RvSettingEntry, int_choices_count),
+                tail + ptr_sz * 2,
+            ),
+            (offset_of!(RvSettingEntry, str_choices), tail + ptr_sz * 2 + 8),
+            (
+                offset_of!(RvSettingEntry, str_choices_count),
+                tail + ptr_sz * 3 + 8,
+            ),
+            (size_of::<RvSettingEntry>(), tail + ptr_sz * 3 + 16),
+        ] {
+            assert_eq!(actual, expected);
+        }
+
+        assert_eq!(
+            align_of::<RvSettingsVtable>(),
+            align_of::<*mut std::ffi::c_void>()
+        );
+        let vtable_offsets = [
+            offset_of!(RvSettingsVtable, ctx),
+            offset_of!(RvSettingsVtable, register),
+            offset_of!(RvSettingsVtable, get_bool),
+            offset_of!(RvSettingsVtable, get_int),
+            offset_of!(RvSettingsVtable, get_float),
+            offset_of!(RvSettingsVtable, get_vec2),
+            offset_of!(RvSettingsVtable, get_vec3),
+            offset_of!(RvSettingsVtable, get_string),
+            offset_of!(RvSettingsVtable, set_bool),
+            offset_of!(RvSettingsVtable, set_int),
+            offset_of!(RvSettingsVtable, set_float),
+            offset_of!(RvSettingsVtable, set_vec2),
+            offset_of!(RvSettingsVtable, set_vec3),
+            offset_of!(RvSettingsVtable, set_string),
+        ];
+        for (idx, offset) in vtable_offsets.into_iter().enumerate() {
+            assert_eq!(offset, ptr_sz * idx);
+        }
+        assert_eq!(size_of::<RvSettingsVtable>(), ptr_sz * vtable_offsets.len());
     }
 }

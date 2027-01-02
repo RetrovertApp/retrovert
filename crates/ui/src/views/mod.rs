@@ -1,5 +1,6 @@
 pub mod chrome;
 pub mod scopes_plugin;
+pub mod settings;
 pub mod sleeve;
 pub mod transport_plugin;
 
@@ -76,6 +77,20 @@ pub struct PillStyle {
     pub pad_h: u16,
     pub pad_v: u16,
     pub radius: f32,
+}
+
+pub const fn toggle_pill_colors(
+    active: bool,
+    p: &crate::theme::Palette,
+    inactive_bg: Color,
+    inactive_border: Color,
+    inactive_text: Color,
+) -> (Color, Color, Color) {
+    if active {
+        (p.accent, p.accent, p.canvas)
+    } else {
+        (inactive_bg, inactive_border, inactive_text)
+    }
 }
 
 pub fn clickable_pill(id: &str, label: &str, style: PillStyle) -> bool {

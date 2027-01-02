@@ -1941,7 +1941,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "retrovert-host"
 version = "0.1.0"
-source = "git+https://github.com/RetrovertApp/retrovert_api.git?rev=36e0f66fa61e83d0532e1cce1c34b37c9a111a5b#36e0f66fa61e83d0532e1cce1c34b37c9a111a5b"
+source = "git+https://github.com/RetrovertApp/retrovert_api.git?rev=66fa872b5d55f26e0e9f7cf7a8a6b2011f55237c#66fa872b5d55f26e0e9f7cf7a8a6b2011f55237c"
 dependencies = [
  "cc",
  "libc",
@@ -2074,6 +2074,7 @@ dependencies = [
  "retrovert-ui-service",
  "retrovert-view-api",
  "rfd",
+ "settings-store",
 ]
 
 [[package]]
@@ -2293,6 +2294,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "settings-store"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

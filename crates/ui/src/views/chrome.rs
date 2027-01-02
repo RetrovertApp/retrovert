@@ -11,10 +11,12 @@ use crate::player_session::{CatalogPhase, CatalogStatus};
 use crate::theme::Palette;
 use crate::views::{
     PillStyle, clickable_pill, container, container_auto, spacer_grow, text_tracked, text_ui,
+    toggle_pill_colors,
 };
 
 pub fn draw_top_bar(
     catalog: &CatalogStatus,
+    settings_open: bool,
     p: &Palette,
     fonts: &UiFonts,
     commands: &mut Vec<UiCommand>,
@@ -89,6 +91,7 @@ pub fn draw_top_bar(
                 },
                 || {
                     draw_catalog_pill(catalog, p, fonts, commands);
+                    draw_settings_pill(settings_open, p, fonts, commands);
 
                     if clickable_pill(
                         "top_open_file",
@@ -110,6 +113,37 @@ pub fn draw_top_bar(
             );
         },
     );
+}
+
+fn draw_settings_pill(
+    settings_open: bool,
+    p: &Palette,
+    fonts: &UiFonts,
+    commands: &mut Vec<UiCommand>,
+) {
+    let (bg, border, text_color) = toggle_pill_colors(
+        settings_open,
+        p,
+        p.card_elevated,
+        p.border_strong,
+        p.text_primary,
+    );
+    if clickable_pill(
+        "top_settings",
+        if settings_open { "Back" } else { "Settings" },
+        PillStyle {
+            font: fonts.ui,
+            font_size: 12,
+            bg,
+            border,
+            text_color,
+            pad_h: 12,
+            pad_v: 6,
+            radius: 5.0,
+        },
+    ) {
+        commands.push(UiCommand::ToggleSettings);
+    }
 }
 
 fn draw_catalog_pill(

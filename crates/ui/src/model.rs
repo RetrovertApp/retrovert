@@ -124,6 +124,7 @@ pub enum UiCommand {
     SetLayout(NowPlayingLayout),
     OpenFile,
     CheckPluginUpdates,
+    ToggleSettings,
 }
 
 #[must_use]

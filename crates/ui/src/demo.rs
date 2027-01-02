@@ -158,7 +158,7 @@ impl DemoSession {
             UiCommand::SetLayout(layout) => {
                 self.snapshot.layout = layout;
             }
-            UiCommand::OpenFile | UiCommand::CheckPluginUpdates => {}
+            UiCommand::OpenFile | UiCommand::CheckPluginUpdates | UiCommand::ToggleSettings => {}
         }
         self.refresh_scopes();
     }

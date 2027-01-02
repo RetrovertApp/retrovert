@@ -61,6 +61,9 @@ pub type RvViewCreateFn =
 /// Updates and renders a view instance for one frame against `session`.
 pub type RvViewUpdateFn =
     unsafe extern "C" fn(instance: *mut c_void, session: *const RvSession) -> i32;
+/// Notifies a view instance that one or more settings changed.
+pub type RvViewSettingsUpdatedFn =
+    unsafe extern "C" fn(instance: *mut c_void, session: *const RvSession) -> i32;
 
 /// Host session callback table supplied to a view during `update`.
 #[repr(C)]
@@ -88,6 +91,8 @@ pub struct RvViewPlugin {
     pub destroy: Option<RvDestroyFn>,
     /// Draws one frame and exchanges commands/events with the session.
     pub update: Option<RvViewUpdateFn>,
+    /// Optional callback invoked when host/plugin settings change.
+    pub settings_updated: Option<RvViewSettingsUpdatedFn>,
     /// Bitmask of `RV_VIEW_FLAG_*` capability flags.
     pub flags: u32,
     /// Reserved for future ABI alignment; must be zero.

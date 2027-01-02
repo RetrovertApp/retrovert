@@ -7,19 +7,59 @@ use retrovert_ui_service::{
     UiAxisLine, UiBundle, UiCanvasConfig, UiContainerConfig, UiFontRole, UiLayoutDirection,
     UiPalette, UiPanelConfig, UiPoint, UiRect, UiSizeMode, UiStroke, UiTextConfig,
 };
-use retrovert_view_api::{Services, View, ViewSession};
+use retrovert_view_api::{
+    ServiceHandle, Services, SettingDesc, SettingsFacade, SettingsService, View, ViewSession,
+};
 
-const MAX_VISIBLE_VOICES: usize = 4;
-const SCOPES_ROW_HEIGHT: f32 = 248.0;
+/// Settings module id registered by [`ScopesPluginView`].
+pub const SCOPES_SETTINGS_MODULE: &str = "retrovert.scopes";
+
+const SETTING_MAX_VOICES: &str = "max_visible_voices";
+const SETTING_GRID_DIVISIONS: &str = "grid_divisions";
+const SETTING_TRACE_WIDTH: &str = "trace_width";
+const SETTING_ROW_HEIGHT: &str = "row_height";
+const SETTING_SHOW_PEAKS: &str = "show_peaks";
+
+const DEFAULT_MAX_VISIBLE_VOICES: usize = 4;
+const MAX_VOICES_RANGE: (i32, i32) = (1, 8);
+const DEFAULT_SCOPES_ROW_HEIGHT: f32 = 248.0;
+const ROW_HEIGHT_RANGE: (f32, f32) = (140.0, 420.0);
 const FALLBACK_SCOPE_W: f32 = 260.0;
 const FALLBACK_SCOPE_H: f32 = 160.0;
 const PEAK_BAR_W: f32 = 42.0;
 const PEAK_BAR_H: f32 = 6.0;
-const GRID_DIVISIONS: u8 = 4;
+const DEFAULT_GRID_DIVISIONS: u8 = 4;
+const GRID_DIVISIONS_RANGE: (i32, i32) = (0, 8);
+const DEFAULT_TRACE_WIDTH: f32 = 1.8;
+const TRACE_WIDTH_RANGE: (f32, f32) = (0.5, 4.0);
+const DEFAULT_SHOW_PEAKS: bool = true;
+
+#[derive(Clone, Copy, Debug)]
+struct ScopesConfig {
+    max_visible_voices: usize,
+    grid_divisions: u8,
+    trace_width: f32,
+    row_height: f32,
+    show_peaks: bool,
+}
+
+impl Default for ScopesConfig {
+    fn default() -> Self {
+        Self {
+            max_visible_voices: DEFAULT_MAX_VISIBLE_VOICES,
+            grid_divisions: DEFAULT_GRID_DIVISIONS,
+            trace_width: DEFAULT_TRACE_WIDTH,
+            row_height: DEFAULT_SCOPES_ROW_HEIGHT,
+            show_peaks: DEFAULT_SHOW_PEAKS,
+        }
+    }
+}
 
 /// Multi-channel oscilloscope and peak meter row driven solely by `RequestViz` and `VizFrame`.
 pub struct ScopesPluginView {
     ui: UiBundle,
+    settings: Option<ServiceHandle<SettingsService>>,
+    config: ScopesConfig,
     points: Vec<UiPoint>,
 }
 
@@ -27,19 +67,104 @@ impl ScopesPluginView {
     /// Creates a new scopes view instance using host-provided UI services.
     #[must_use]
     pub fn create(services: &Services<'_>) -> Option<Self> {
+        let ui = UiBundle::from_services(services)?;
+        let settings = services.get::<SettingsService>();
+        let config = settings.map_or_else(ScopesConfig::default, |handle| {
+            let facade = services.borrow(&handle);
+            Self::register_settings(facade);
+            Self::read_config(facade)
+        });
         Some(Self {
-            ui: UiBundle::from_services(services)?,
+            ui,
+            settings,
+            config,
             points: Vec::new(),
         })
     }
 
-    fn draw_empty_state(ctx: &retrovert_ui_service::UiContext<'_>) {
+    fn register_settings(settings: SettingsFacade<'_>) {
+        let entries = [
+            SettingDesc::int(
+                SETTING_MAX_VOICES,
+                "Visible Voices",
+                i32::try_from(DEFAULT_MAX_VISIBLE_VOICES).unwrap_or(4),
+                Some(MAX_VOICES_RANGE),
+            )
+            .desc("Maximum number of oscilloscope voice cards displayed side by side.")
+            .group("Layout"),
+            SettingDesc::float(
+                SETTING_ROW_HEIGHT,
+                "Row Height",
+                DEFAULT_SCOPES_ROW_HEIGHT,
+                Some(ROW_HEIGHT_RANGE),
+            )
+            .desc("Height of the oscilloscope strip in logical pixels.")
+            .group("Layout"),
+            SettingDesc::int(
+                SETTING_GRID_DIVISIONS,
+                "Grid Divisions",
+                i32::from(DEFAULT_GRID_DIVISIONS),
+                Some(GRID_DIVISIONS_RANGE),
+            )
+            .desc("Number of background graticule divisions (0 hides the grid).")
+            .group("Trace"),
+            SettingDesc::float(
+                SETTING_TRACE_WIDTH,
+                "Trace Width",
+                DEFAULT_TRACE_WIDTH,
+                Some(TRACE_WIDTH_RANGE),
+            )
+            .desc("Stroke width of the oscilloscope waveform trace.")
+            .group("Trace"),
+            SettingDesc::bool(SETTING_SHOW_PEAKS, "Show Peak Meters", DEFAULT_SHOW_PEAKS)
+                .desc("Show per-voice numeric and bar VU peak meters below each trace.")
+                .group("Meters"),
+        ];
+        if let Err(err) = settings.register(
+            SCOPES_SETTINGS_MODULE,
+            "Scopes",
+            Some("Plugins"),
+            &entries,
+        ) {
+            log::warn!("scopes plugin failed to register settings: {err:?}");
+        }
+    }
+
+    fn read_config(settings: SettingsFacade<'_>) -> ScopesConfig {
+        let defaults = ScopesConfig::default();
+        let read_int = |key, (lo, hi): (i32, i32)| {
+            settings
+                .get_int(SCOPES_SETTINGS_MODULE, key)
+                .map(|v| v.clamp(lo, hi))
+        };
+        let read_float = |key, (lo, hi): (f32, f32), fallback| {
+            settings
+                .get_float(SCOPES_SETTINGS_MODULE, key)
+                .filter(|v| v.is_finite())
+                .map_or(fallback, |v| v.clamp(lo, hi))
+        };
+        ScopesConfig {
+            max_visible_voices: read_int(SETTING_MAX_VOICES, MAX_VOICES_RANGE)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(defaults.max_visible_voices),
+            grid_divisions: read_int(SETTING_GRID_DIVISIONS, GRID_DIVISIONS_RANGE)
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(defaults.grid_divisions),
+            trace_width: read_float(SETTING_TRACE_WIDTH, TRACE_WIDTH_RANGE, defaults.trace_width),
+            row_height: read_float(SETTING_ROW_HEIGHT, ROW_HEIGHT_RANGE, defaults.row_height),
+            show_peaks: settings
+                .get_bool(SCOPES_SETTINGS_MODULE, SETTING_SHOW_PEAKS)
+                .unwrap_or(defaults.show_peaks),
+        }
+    }
+
+    fn draw_empty_state(&self, ctx: &retrovert_ui_service::UiContext<'_>) {
         ctx.core.panel(
             UiPanelConfig {
                 direction: UiLayoutDirection::Column as u32,
                 width_mode: UiSizeMode::Grow as u32,
                 height_mode: UiSizeMode::Fixed as u32,
-                height: SCOPES_ROW_HEIGHT,
+                height: self.config.row_height,
                 padding: 12.0,
                 gap: 8.0,
                 bg_rgba: ctx.palette.surface_elevated,
@@ -213,7 +338,9 @@ impl ScopesPluginView {
                     },
                 );
 
-                Self::draw_card_footer(ctx, idx, clamped_peak);
+                if self.config.show_peaks {
+                    Self::draw_card_footer(ctx, idx, clamped_peak);
+                }
             },
         );
     }
@@ -227,8 +354,8 @@ impl ScopesPluginView {
         color: u32,
     ) {
         let grid = ctx.palette.scope_grid;
-        for i in 1_u8..GRID_DIVISIONS {
-            let ratio = f32::from(i) / f32::from(GRID_DIVISIONS);
+        for i in 1_u8..self.config.grid_divisions {
+            let ratio = f32::from(i) / f32::from(self.config.grid_divisions);
             ctx.canvas.vline(UiAxisLine {
                 x: w * ratio,
                 y: 0.0,
@@ -279,7 +406,7 @@ impl ScopesPluginView {
         ctx.canvas.polyline(
             &self.points,
             UiStroke {
-                width: 1.8,
+                width: self.config.trace_width,
                 color_rgba: color,
             },
         );
@@ -295,9 +422,9 @@ impl View for ScopesPluginView {
 
         let ctx = self.ui.borrow(session);
         let viz = session.latest::<VizFrame>();
-        let channel_count = viz
-            .as_ref()
-            .map_or(0, |frame| frame.channels().len().min(MAX_VISIBLE_VOICES));
+        let channel_count = viz.as_ref().map_or(0, |frame| {
+            frame.channels().len().min(self.config.max_visible_voices)
+        });
 
         if let Some(frame) = viz.filter(|_| channel_count > 0) {
             ctx.core.panel(
@@ -305,7 +432,7 @@ impl View for ScopesPluginView {
                     direction: UiLayoutDirection::Row as u32,
                     width_mode: UiSizeMode::Grow as u32,
                     height_mode: UiSizeMode::Fixed as u32,
-                    height: SCOPES_ROW_HEIGHT,
+                    height: self.config.row_height,
                     gap: 12.0,
                     padding: 0.0,
                     ..UiPanelConfig::default()
@@ -320,7 +447,13 @@ impl View for ScopesPluginView {
                 },
             );
         } else {
-            Self::draw_empty_state(&ctx);
+            self.draw_empty_state(&ctx);
+        }
+    }
+
+    fn settings_updated(&mut self, session: &ViewSession<'_>) {
+        if let Some(handle) = self.settings {
+            self.config = Self::read_config(session.service(&handle));
         }
     }
 }
@@ -555,17 +688,19 @@ mod tests {
                     fallback_ctx,
                 }
             };
+            let owner = NonZeroU64::new(2).unwrap_or(NonZeroU64::MIN);
             // SAFETY: `rec` and `host` stay live until `view` drops.
-            let services = unsafe { Services::new(Some(lookup_recording), (&raw mut rec).cast()) };
+            let services =
+                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
             let Some(mut view) = ScopesPluginView::create(&services) else {
                 panic!("ScopesPluginView::create returned None");
             };
 
-            let owner = NonZeroU64::new(2).unwrap_or(NonZeroU64::MIN);
             let mut session = SessionBridge::new();
 
             // Frame 1: no VizFrame published yet -> empty state + RequestViz sent.
-            session.run_view(&mut view, owner);
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
             assert!(session.viz_demanded());
             {
                 let drawn = log.borrow();
@@ -600,7 +735,8 @@ mod tests {
             assert!(session.sync_for_demand(&frame));
             *log.borrow_mut() = RecordedDraw::default();
 
-            session.run_view(&mut view, owner);
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
             assert!(session.viz_demanded());
             let drawn = log.borrow();
             let lens: Vec<usize> = drawn.polylines.iter().map(Vec::len).collect();
@@ -614,8 +750,8 @@ mod tests {
             // Only voice 0 has peak > 0.01, so 4 background tracks + 1 lit bar = 5 rects.
             assert_eq!(drawn.fill_rects.len(), 5);
             assert_eq!(drawn.canvas_ids.len(), 8);
-            assert_eq!(drawn.hlines, 4 * (GRID_DIVISIONS as usize - 1));
-            assert_eq!(drawn.vlines, 4 * (GRID_DIVISIONS as usize - 1));
+            assert_eq!(drawn.hlines, 4 * (DEFAULT_GRID_DIVISIONS as usize - 1));
+            assert_eq!(drawn.vlines, 4 * (DEFAULT_GRID_DIVISIONS as usize - 1));
         });
     }
 
@@ -638,19 +774,21 @@ mod tests {
                     fallback_ctx,
                 }
             };
+            let owner = NonZeroU64::new(3).unwrap_or(NonZeroU64::MIN);
             // SAFETY: `rec` and `host` stay live until `view` drops.
-            let services = unsafe { Services::new(Some(lookup_recording), (&raw mut rec).cast()) };
+            let services =
+                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
             let Some(mut view) = ScopesPluginView::create(&services) else {
                 panic!("ScopesPluginView::create returned None");
             };
-            let owner = NonZeroU64::new(3).unwrap_or(NonZeroU64::MIN);
             let mut session = SessionBridge::new();
 
             // 0-channel VizFrame renders empty state.
             session.publish::<VizFrame>(|b| {
                 VizFrame::write(b).channels(0, |_, _| {});
             });
-            session.run_view(&mut view, owner);
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
             assert!(
                 log.borrow()
                     .texts
@@ -669,7 +807,8 @@ mod tests {
                     }
                 });
             });
-            session.run_view(&mut view, owner);
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
             let drawn = log.borrow();
             assert_eq!(drawn.polylines.len(), 1);
             for &(x, y) in &drawn.polylines[0] {
@@ -677,13 +816,101 @@ mod tests {
                 assert!(y.is_finite() && (0.0..=FALLBACK_SCOPE_H).contains(&y));
             }
             // 2 cards * 3 grid hlines + 1 flatline hline for channel 0.
-            assert_eq!(drawn.hlines, 2 * (GRID_DIVISIONS as usize - 1) + 1);
+            assert_eq!(drawn.hlines, 2 * (DEFAULT_GRID_DIVISIONS as usize - 1) + 1);
             assert!(drawn.texts.iter().any(|t| t == "PEAK   0%"));
             assert!(drawn.texts.iter().any(|t| t == "PEAK 100%"));
             // Empty name on channel 0 must not push an empty text label.
             assert!(!drawn.texts.iter().any(String::is_empty));
             // 2 background tracks + 1 lit bar (NaN peak suppressed).
             assert_eq!(drawn.fill_rects.len(), 3);
+        });
+    }
+
+    #[test]
+    fn scopes_plugin_view_reacts_to_global_settings_updates() {
+        use settings_store::{Layer, SettingKey, SettingValue};
+
+        let host = HostServices::new();
+        let store = host.settings_store();
+        let log = Rc::new(RefCell::new(RecordedDraw::default()));
+        let mut core_adapter = UiCoreAdapter::new(RecordingCore(Rc::clone(&log)), NoopPolicy);
+        let mut canvas_adapter = UiCanvasAdapter::new(RecordingCanvas(Rc::clone(&log)), NoopPolicy);
+
+        host.with_get_service(|fallback_get, fallback_ctx| {
+            // SAFETY: adapters live for the entire closure.
+            let mut rec = unsafe {
+                RecordingHost {
+                    core: UiCoreAdapter::vtable_from_ptr(&raw mut core_adapter),
+                    canvas: UiCanvasAdapter::vtable_from_ptr(&raw mut canvas_adapter),
+                    fallback_get,
+                    fallback_ctx,
+                }
+            };
+            let owner = NonZeroU64::new(4).unwrap_or(NonZeroU64::MIN);
+            // SAFETY: `rec` and `host` stay live until `view` drops.
+            let services =
+                unsafe { Services::with_owner(Some(lookup_recording), (&raw mut rec).cast(), owner) };
+            let Some(mut view) = ScopesPluginView::create(&services) else {
+                panic!("ScopesPluginView::create returned None");
+            };
+
+            // Settings module was registered globally by `create`.
+            assert!(store.borrow().module_view(SCOPES_SETTINGS_MODULE).is_some());
+
+            // Update settings from the global store: 2 voices, no grid, hide peaks.
+            {
+                let mut s = store.borrow_mut();
+                assert_eq!(
+                    s.set_at(
+                        SettingKey::new(SCOPES_SETTINGS_MODULE, SETTING_MAX_VOICES),
+                        Layer::Global,
+                        &SettingValue::Int {
+                            value: 2,
+                            range: None,
+                        },
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    s.set_at(
+                        SettingKey::new(SCOPES_SETTINGS_MODULE, SETTING_GRID_DIVISIONS),
+                        Layer::Global,
+                        &SettingValue::Int {
+                            value: 0,
+                            range: None,
+                        },
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    s.set_at(
+                        SettingKey::new(SCOPES_SETTINGS_MODULE, SETTING_SHOW_PEAKS),
+                        Layer::Global,
+                        &SettingValue::Bool(false),
+                    ),
+                    Ok(())
+                );
+            }
+
+            let mut session = SessionBridge::new();
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.notify_settings_updated(&mut view, owner) };
+
+            session.publish::<VizFrame>(|b| {
+                VizFrame::write(b).channels(4, |idx, mut ch| {
+                    let name = format!("CH{}", idx + 1);
+                    ch.name(&name).peak(0.5).samples(&[0.1, -0.1, 0.2]);
+                });
+            });
+            // SAFETY: `view` was created with `owner` against live `rec`/`host`.
+            unsafe { session.run_view(&mut view, owner) };
+
+            let drawn = log.borrow();
+            assert_eq!(drawn.polylines.len(), 2);
+            assert_eq!(drawn.hlines, 0);
+            assert_eq!(drawn.vlines, 0);
+            assert_eq!(drawn.fill_rects, [] as [(f32, f32); 0]);
+            assert!(!drawn.texts.iter().any(|t| t.starts_with("PEAK")));
         });
     }
 }

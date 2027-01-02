@@ -17,6 +17,6 @@ pub use output::{
     audio_ring, start_cpal_output,
 };
 pub use worker::{
-    AudioRuntime, CatalogSnapshot, InitInfo, MountedTrack, PluginSource, RuntimeConfig,
-    RuntimeObserver, RuntimeStatus,
+    AudioRuntime, CatalogSnapshot, InitInfo, MountedTrack, PluginSettingWrite,
+    PluginSettingsModule, PluginSource, RuntimeConfig, RuntimeObserver, RuntimeStatus,
 };

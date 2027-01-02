@@ -150,6 +150,7 @@ impl<V: View> ViewPlugin<V> {
             create: Some(view_create_stub),
             destroy: Some(view_destroy::<V>),
             update: Some(view_update::<V>),
+            settings_updated: Some(view_settings_updated::<V>),
             flags: RV_VIEW_FLAG_NONE,
             reserved: 0,
         };
@@ -229,7 +230,7 @@ pub unsafe fn create_view_instance<V: View>(
 ) -> *mut c_void {
     let owner_id = next_view_owner_id();
     // SAFETY: caller upholds `RvGetService` ABI contract.
-    let services = unsafe { Services::for_view(get_service, host, owner_id) };
+    let services = unsafe { Services::with_owner(get_service, host, owner_id) };
     let view = match catch_unwind(AssertUnwindSafe(|| create(&services))) {
         Ok(Some(view)) => view,
         Ok(None) => return ptr::null_mut(),
@@ -259,16 +260,10 @@ pub unsafe extern "C" fn view_destroy<V: View>(instance: *mut c_void) {
     }
 }
 
-/// # Safety
-/// - `instance` must point to a live `ViewInstance<V>` and `raw_session` must point to a valid,
-///   aligned [`RvSession`] for the duration of the call on the UI thread.
-/// - Calls to `view_update` and `view_destroy` on the same `instance` must be serialized and
-///   non-reentrant (session callbacks must not re-enter this instance).
-/// - Bytes returned by `raw_session.latest` / `raw_session.event_at` must remain valid, aligned,
-///   and immutable for the duration of the call.
-pub unsafe extern "C" fn view_update<V: View>(
+unsafe fn invoke_view_session<V: View>(
     instance: *mut c_void,
     raw_session: *const RvSession,
+    op: fn(&mut V, &ViewSession<'_>),
 ) -> i32 {
     if instance.is_null() || raw_session.is_null() {
         return -1;
@@ -277,9 +272,9 @@ pub unsafe extern "C" fn view_update<V: View>(
     // for the duration of this call.
     let (inst, raw) = unsafe { (&mut *instance.cast::<ViewInstance<V>>(), &*raw_session) };
     let res = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `raw` and its callback payloads remain live and immutable for `update`.
+        // SAFETY: `raw` and its callback payloads remain live and immutable for `op`.
         let session = unsafe { ViewSession::from_raw(raw, inst.owner_id) };
-        inst.view.update(&session);
+        op(&mut inst.view, &session);
     }));
     match res {
         Ok(()) => 0,
@@ -288,6 +283,31 @@ pub unsafe extern "C" fn view_update<V: View>(
             -1
         }
     }
+}
+
+/// # Safety
+/// - `instance` must point to a live `ViewInstance<V>` and `raw_session` must point to a valid,
+///   aligned [`RvSession`] for the duration of the call on the UI thread.
+/// - Calls to `view_update`, `view_settings_updated`, and `view_destroy` on the same `instance`
+///   must be serialized and non-reentrant (session callbacks must not re-enter this instance).
+/// - Bytes returned by `raw_session.latest` / `raw_session.event_at` must remain valid, aligned,
+///   and immutable for the duration of the call.
+pub unsafe extern "C" fn view_update<V: View>(
+    instance: *mut c_void,
+    raw_session: *const RvSession,
+) -> i32 {
+    // SAFETY: caller upholds `view_update` ABI contract.
+    unsafe { invoke_view_session::<V>(instance, raw_session, V::update) }
+}
+
+/// # Safety
+/// Same safety preconditions as [`view_update`].
+pub unsafe extern "C" fn view_settings_updated<V: View>(
+    instance: *mut c_void,
+    raw_session: *const RvSession,
+) -> i32 {
+    // SAFETY: caller upholds `view_update` ABI contract.
+    unsafe { invoke_view_session::<V>(instance, raw_session, V::settings_updated) }
 }
 
 /// Helper to read a non-empty static C string name when validating plugin descriptors.

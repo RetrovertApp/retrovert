@@ -25,6 +25,7 @@ retrovert-runtime.workspace = true
 retrovert-ui-service.workspace = true
 retrovert-view-api.workspace = true
 rfd = "0.15"
+settings-store.workspace = true
 
 [lints]
 workspace = true
